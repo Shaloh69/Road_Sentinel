@@ -50,7 +50,12 @@ def command(cam_id: str, url: str) -> list:
         "--ai", "http://127.0.0.1:8000",
         "--node", "http://127.0.0.1:3001",
         "--live-sync", "--no-discovery", "--no-adaptive-sampling",
-        "--fps", "15",            # the camera substream's rate
+        # Only labels recordings (the recorder paces by wall clock, so a wrong
+        # value cannot speed clips up). The ANALYSED rate is whatever the
+        # camera's substream sends: set it with raspi_scripts/camera/
+        # set_camera_fps.py (15 by default on these cameras; 25 requested
+        # 2026-11-29).
+        "--fps", "25",
         "--live-width", "0",      # full 640x480: no uplink to save any more
         "--quality", "70",
         "--ai-in-flight", "3",

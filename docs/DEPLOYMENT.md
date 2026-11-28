@@ -200,7 +200,9 @@ camera --H.264 (640x480, 15 fps, ~38 KB/s)--> Pi camera_relay.py :8554
 - **Pi side:** `raspi_scripts/camera/camera_relay.py` (service
   `roadsentinel-relay`) forwards TCP 8554 to the camera's RTSP 554, accepting
   only Tailscale peers, and re-runs camera discovery when the camera's DHCP
-  address changes. The old `roadsentinel-camera` sender service is disabled.
+  address changes. The old `roadsentinel-camera` sender service is to be
+  disabled once the relay is installed — as of 2026-11-29 it is STILL enabled
+  on both Pis, and it does not know the `confirmed` rule (posts every box).
 - **Server side:** `server/ingest/run_ingest.py` starts one sender per line of
   `server/ingest/cameras.env` (gitignored; `CAM-ID=rtsp://user:pass@<pi-tailscale-ip>:8554/...`)
   and restarts it if it exits. Logs: `server/ingest/logs/<camera>.log`; each
@@ -209,6 +211,12 @@ camera --H.264 (640x480, 15 fps, ~38 KB/s)--> Pi camera_relay.py :8554
   delay sized to recent network jitter, 0.15-1.0 s.
 - **Boxes** are drawn into the video on the frame they were detected in; the
   browser no longer overlays its own.
+- **Frame rate** is the camera's own substream setting: the sender analyses
+  every frame it delivers (15 fps by default). Read or change it from the Pi
+  with `raspi_scripts/camera/set_camera_fps.py --rtsp '<camera url>' [--set 25]`
+  (ONVIF; one login attempt, stops on an auth error). 25 fps on both cameras
+  is ~50 of the AI's ~59 fps capacity (18 ms/frame) and ~1.7x the uplink.
+  The ingest's `--fps` only labels recordings, which are paced by wall clock.
 - **Calibration changes** take effect when that camera's sender restarts:
   `schtasks /end /tn RoadSentinel-Ingest` then `/run` restarts both.
 
