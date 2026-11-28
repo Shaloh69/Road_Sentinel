@@ -50,6 +50,9 @@ export function CalibrationTool({
   const [length, setLength] = useState("10");
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  // "loading" until the first MJPEG frame arrives. An offline camera sends
+  // no frames, which used to leave a plain black box with no explanation.
+  const [feed, setFeed] = useState<"loading" | "ok" | "error">("loading");
   const imgRef = useRef<HTMLImageElement>(null);
 
   const streamUrl = `${API}/api/cameras/${cameraId}/stream`;
@@ -107,7 +110,7 @@ export function CalibrationTool({
 
       if (json.success) {
         setMessage(
-          "Calibration saved — speed estimates will use it immediately.",
+          "Calibration saved. It takes effect when this camera's sender restarts on its Pi.",
         );
         onSaved();
       } else {
@@ -173,7 +176,23 @@ export function CalibrationTool({
               alt={cameraName}
               className="w-full h-full object-contain cursor-crosshair"
               src={streamUrl}
+              onError={() => setFeed("error")}
+              onLoad={() => setFeed("ok")}
             />
+            {feed !== "ok" && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 text-center px-6 pointer-events-none">
+                <p className="text-sm font-semibold text-fg">
+                  {feed === "error"
+                    ? "No live feed from this camera"
+                    : "Waiting for the live feed…"}
+                </p>
+                <p className="text-xs text-fg-muted">
+                  If this stays black, the camera is offline (check its power
+                  and cable, and the Status column on the Cameras page). You
+                  need a live picture to place the 4 points.
+                </p>
+              </div>
+            )}
             {points.map((p, i) => (
               <div
                 key={i}
@@ -306,8 +325,8 @@ export function CalibrationGuide({
             <p className="font-semibold text-fg mb-1">Step 4 — Save</p>
             <p>
               The tool solves a perspective transform from your 4 points and
-              stores it on the camera. Speed estimates switch to it immediately
-              — no restart needed.
+              stores it on the camera. The Pi&apos;s camera sender reads it when
+              it starts, so restart that camera&apos;s sender after saving.
             </p>
           </div>
           <div className="p-3 bg-surface-2/60 rounded-lg border border-border">

@@ -57,6 +57,9 @@ RECONNECT_WAIT           = 3.0
 AI_TIMEOUT               = 4.0
 NODE_TIMEOUT             = 5.0
 DETECTION_WRITE_INTERVAL = 1.0   # write at most 1 detection per second to Node
+# A vehicle that reached this speed before stopping did pass by, so it stays
+# counted; only one that never moved gets the stationary marker.
+STATIONARY_MOVED_KMH = 8.0
 INCIDENT_DEDUP_WINDOW    = 30.0  # suppress repeat incident type within this window (s)
 FRAME_PUSH_INTERVAL      = 1.0 / 30  # push MJPEG frame to Node at up to 30 FPS
 PUSH_ACK_TIMEOUT         = 3.0       # max wait for Node's ack of one live frame
@@ -228,6 +231,12 @@ class NodeForwarder:
         self._last_frame     = 0.0
         self._inc_last: dict[str, float] = {}
         self._push_in_flight = 0
+        # Per AI vehicle_id: when its first sighting was posted, the highest
+        # speed it reached, and whether its stationary marker went out.
+        self._posted: dict[str, float] = {}
+        self._top_speed: dict[str, float] = {}
+        self._marked: dict[str, float] = {}
+        self._last_prune = time.monotonic()
 
         # Socket.IO client — persistent WebSocket for low-latency frame streaming
         self._sio = sio_lib.AsyncClient(
@@ -244,16 +253,52 @@ class NodeForwarder:
         incidents  = result.get("incidents",  [])
         now        = time.monotonic()
 
+        # Stationary (parked) vehicles are not traffic: no row, no box, no
+        # sign. Node counts DISTINCT vehicle_ids, so each moving vehicle's
+        # first sighting is posted at once, outside the 1/s throttle — with
+        # two cars in view, the throttle alone would never post the second.
+        moving = [d for d in detections if not d.get("stationary")]
+        just_posted: set = set()
+        for d in moving:
+            vid = d.get("vehicle_id")
+            if not vid:
+                continue
+            if d.get("speed") is not None:
+                self._top_speed[vid] = max(self._top_speed.get(vid, 0.0), float(d["speed"]))
+            if vid not in self._posted:
+                self._posted[vid] = now
+                just_posted.add(vid)
+                await self._post_detection(d)
+        # A vehicle's first frame has no speed yet, so a parked car was posted
+        # above before the AI knew it was parked. One marker row with
+        # stationary=1 tells Node to drop that vehicle from counts and signs.
+        # Not for a car that drove in and then stopped: it did pass by.
+        for d in detections:
+            vid = d.get("vehicle_id")
+            if (d.get("stationary") and vid and vid not in self._marked
+                    and self._top_speed.get(vid, 0.0) < STATIONARY_MOVED_KMH):
+                self._marked[vid] = now
+                await self._post_detection(d)
+
         # Throttled detection write — one per second, highest confidence first
-        if detections and (now - self._last_det) >= DETECTION_WRITE_INTERVAL:
+        if moving and (now - self._last_det) >= DETECTION_WRITE_INTERVAL:
             self._last_det = now
             # Only one detection per interval reaches Node, and Node ignores
             # vehicles marked "leaving" when deciding VEHICLE INCOMING. So a
             # leaving car must never take the slot from one that is not
             # leaving, or an approaching car in the same frame would vanish.
-            pool = [d for d in detections if d.get("direction") != "leaving"] or detections
+            pool = [d for d in moving if d.get("direction") != "leaving"] or moving
             best = max(pool, key=lambda d: d.get("confidence", 0))
-            await self._post_detection(best)
+            if best.get("vehicle_id") not in just_posted:
+                await self._post_detection(best)
+
+        if now - self._last_prune > 300:
+            self._last_prune = now
+            for book in (self._posted, self._marked):
+                for vid in [v for v, t in book.items() if now - t > 600]:
+                    del book[vid]
+            self._top_speed = {v: sp for v, sp in self._top_speed.items()
+                               if v in self._posted or v in self._marked}
 
         # Incident forwarding — filter by confidence, deduplicated per type
         for inc in incidents:
@@ -341,6 +386,9 @@ class NodeForwarder:
             "bbox_height":  int(bbox.get("height", 0)),
             # "approaching" / "leaving" from the AI tracker; None until known.
             "direction":    det.get("direction"),
+            # AI tracker id (one per passing vehicle) and parked flag.
+            "vehicle_id":   det.get("vehicle_id"),
+            "stationary":   bool(det.get("stationary")),
         }
         try:
             async with self._session.post(
@@ -1322,11 +1370,17 @@ async def run(
                             captured_at=captured_at,
                         )
                         stats.record_send(True)
-                        sampler.note_result(result)
+                        # Parked vehicles are ignored everywhere but the
+                        # forwarder (which posts their one stationary marker):
+                        # no burned-in box, no "vehicle active" sampling.
+                        seen = dict(result, detections=[
+                            d for d in result.get("detections") or []
+                            if not d.get("stationary")])
+                        sampler.note_result(seen)
                         if recorder:
-                            recorder.note_result(result)
+                            recorder.note_result(seen)
                         if clip:
-                            clip.note_result(result)
+                            clip.note_result(seen)
                         if forwarder:
                             await forwarder.handle(result)
                         else:

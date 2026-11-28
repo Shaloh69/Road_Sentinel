@@ -44,11 +44,25 @@ const MIGRATIONS: string[] = [
     bbox_height  FLOAT           NOT NULL,
     direction    VARCHAR(50),
     lane_number  INT,
+    vehicle_id   VARCHAR(64)     NULL,
+    stationary   TINYINT(1)      NOT NULL DEFAULT 0,
     PRIMARY KEY (id),
     INDEX idx_det_cam_time (camera_id, timestamp),
+    INDEX idx_det_vehicle (vehicle_id),
     CONSTRAINT fk_det_camera FOREIGN KEY (camera_id)
       REFERENCES cameras(id) ON DELETE CASCADE
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+
+  // One passing vehicle used to be stored as many detection rows (about one a
+  // second while in view) and every row was counted as a vehicle. vehicle_id
+  // is the AI tracker's id for the vehicle, so counts can be DISTINCT
+  // vehicles; stationary marks a tracked vehicle measured at walking pace or
+  // less (a parked car), which is excluded from counts and from the signs.
+  // Separate statements: an ER_DUP_FIELDNAME on one must not skip the others
+  // (MySQL has no ADD COLUMN IF NOT EXISTS).
+  `ALTER TABLE detections ADD COLUMN vehicle_id VARCHAR(64) NULL`,
+  `ALTER TABLE detections ADD COLUMN stationary TINYINT(1) NOT NULL DEFAULT 0`,
+  `ALTER TABLE detections ADD INDEX idx_det_vehicle (vehicle_id)`,
 
   // ── incidents ────────────────────────────────────────────────────────────────
   `CREATE TABLE IF NOT EXISTS incidents (

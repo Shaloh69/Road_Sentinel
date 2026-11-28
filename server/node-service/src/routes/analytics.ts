@@ -1,6 +1,7 @@
 import { Router, Request, Response } from "express";
 import { query } from "../config/database";
 import { HourlyAnalytics, ApiResponse } from "../types";
+import { vehiclesSql } from "../database/vehicles";
 
 const router = Router();
 
@@ -11,8 +12,7 @@ router.get("/summary", async (req: Request, res: Response) => {
     const [traffic, incidents, cameras] = await Promise.all([
       query<{ total: number; avg_speed: number | null }[]>(`
         SELECT COUNT(*) AS total, AVG(speed) AS avg_speed
-        FROM detections
-        WHERE timestamp >= CURDATE()
+        FROM ${vehiclesSql("timestamp >= CURDATE()")} v
       `),
       query<{ total: number }[]>(`
         SELECT COUNT(*) AS total
@@ -73,15 +73,14 @@ router.get("/hourly", async (req: Request, res: Response) => {
         `SELECT ${hourOf} AS hour_timestamp,
                 COUNT(*) AS total_vehicles,
                 AVG(speed) AS avg_speed,
-                MAX(speed) AS max_speed,
-                MIN(speed) AS min_speed,
+                MAX(max_speed) AS max_speed,
+                MIN(min_speed) AS min_speed,
                 CAST(SUM(vehicle_type = 'car')        AS SIGNED) AS car_count,
                 CAST(SUM(vehicle_type = 'truck')      AS SIGNED) AS truck_count,
                 CAST(SUM(vehicle_type = 'bus')        AS SIGNED) AS bus_count,
                 CAST(SUM(vehicle_type = 'motorcycle') AS SIGNED) AS motorcycle_count,
                 CAST(SUM(vehicle_type = 'bicycle')    AS SIGNED) AS bicycle_count
-           FROM detections
-          WHERE ${range}
+           FROM ${vehiclesSql(range)} v
           GROUP BY hour_timestamp
           ORDER BY hour_timestamp ASC`,
         params,
@@ -131,16 +130,15 @@ router.get("/speed", async (req: Request, res: Response) => {
       SELECT
         FLOOR(speed / 10) * 10 AS speed_bucket,
         COUNT(*) AS count
-      FROM detections
+      FROM ${vehiclesSql(
+        "timestamp >= NOW() - INTERVAL ? HOUR" +
+          (camera_id ? " AND camera_id = ?" : ""),
+      )} v
       WHERE speed IS NOT NULL
-        AND timestamp >= NOW() - INTERVAL ? HOUR
     `;
     const params: (string | number)[] = [parseInt(hours)];
 
-    if (camera_id) {
-      sql += " AND camera_id = ?";
-      params.push(camera_id);
-    }
+    if (camera_id) params.push(camera_id);
 
     sql += " GROUP BY speed_bucket ORDER BY speed_bucket ASC";
 
@@ -170,21 +168,19 @@ router.get("/violations", async (req: Request, res: Response) => {
       SELECT
         HOUR(d.timestamp) AS hour,
         COUNT(*) AS violations,
-        ROUND(AVG(d.speed), 1) AS avg_speed,
-        ROUND(MAX(d.speed), 1) AS max_speed,
+        ROUND(AVG(d.max_speed), 1) AS avg_speed,
+        ROUND(MAX(d.max_speed), 1) AS max_speed,
         c.speed_limit AS speed_limit
-      FROM detections d
+      FROM ${vehiclesSql(
+        "DATE(timestamp) = ?" + (camera_id ? " AND camera_id = ?" : ""),
+      )} d
       JOIN cameras c ON d.camera_id = c.id
-      WHERE DATE(d.timestamp) = ?
-        AND d.speed IS NOT NULL
-        AND d.speed > c.speed_limit
+      WHERE d.max_speed IS NOT NULL
+        AND d.max_speed > c.speed_limit
     `;
     const params: (string | number)[] = [day];
 
-    if (camera_id) {
-      sql += " AND d.camera_id = ?";
-      params.push(camera_id);
-    }
+    if (camera_id) params.push(camera_id);
 
     sql += " GROUP BY HOUR(d.timestamp), c.speed_limit ORDER BY hour ASC";
 

@@ -1,6 +1,7 @@
 import { Router, Request, Response } from "express";
 import { query } from "../config/database";
 import { activeSignMode, isSignDisabled } from "./sign-mode";
+import { vehiclesSql } from "../database/vehicles";
 
 const router = Router();
 
@@ -101,10 +102,21 @@ router.get("/", async (_req: Request, res: Response) => {
         // confirmed "leaving" is dropped: no direction yet (seen in one frame,
         // or crossing sideways) still counts, so an approaching car is never
         // missed for want of tracking.
+        //
+        // Parked vehicles are excluded too. Rows already flagged stationary
+        // are skipped, and so is a vehicle whose stationary marker came AFTER
+        // its first sighting (that first frame has no speed yet, so it was
+        // posted as moving) — otherwise every parked car lit the sign for
+        // VEHICLE_ALERT_SECS each time its track restarted.
         query<{ camera_id: string; last_seen: string }[]>(
           `SELECT camera_id, MAX(timestamp) AS last_seen FROM detections
            WHERE timestamp >= NOW() - INTERVAL ? SECOND
              AND (direction IS NULL OR direction <> 'leaving')
+             AND stationary = 0
+             AND (vehicle_id IS NULL OR vehicle_id NOT IN (
+                   SELECT vehicle_id FROM detections
+                    WHERE stationary = 1 AND vehicle_id IS NOT NULL
+                      AND timestamp >= NOW() - INTERVAL 10 MINUTE))
            GROUP BY camera_id`,
           [VEHICLE_ALERT_SECS],
         ),
@@ -113,7 +125,7 @@ router.get("/", async (_req: Request, res: Response) => {
         ),
         query<{ vehicles: number; incidents: number }[]>(
           `SELECT
-             (SELECT COUNT(*) FROM detections WHERE timestamp >= CURDATE()) AS vehicles,
+             (SELECT COUNT(*) FROM ${vehiclesSql("timestamp >= CURDATE()")} v) AS vehicles,
              (SELECT COUNT(*) FROM incidents  WHERE DATE(timestamp) = CURDATE()) AS incidents`,
         ),
       ]);

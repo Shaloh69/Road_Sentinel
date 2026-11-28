@@ -29,6 +29,20 @@ class TrafficDetector:
     # Tracks are pruned after TRACK_TTL seconds without a match.
     TRACK_TTL  = 2.0    # seconds before a track is dropped
 
+    # ── Stationary vehicles and counting once (2026-11-28) ────────────────────
+    # A parked car is detected in every frame ("car 83% - 0.2 km/h") and was
+    # counted, boxed and lit the sign like traffic. A track whose median speed
+    # is below STATIONARY_KMH is flagged 'stationary'; it clears only once the
+    # median reaches MOVING_KMH, so jitter around the threshold cannot flicker.
+    STATIONARY_KMH = 3.0
+    MOVING_KMH     = 6.0
+    # A parked car's detection drops out now and then (occlusion, a confidence
+    # dip). With the 2 s TTL its track died and it came back as a NEW vehicle,
+    # i.e. counted again. Stationary tracks are kept this long instead, and
+    # across such a gap they are matched by IoU only (their box does not move),
+    # never by the nearest-centre fallback.
+    STATIONARY_TTL = 30.0
+
     # ── Speed-estimation guards ───────────────────────────────────────────────
     # Raised from 0.25. A loose IoU lets a NEW vehicle appearing near where an
     # old one was inherit that track, and the "distance moved" then measured is
@@ -68,6 +82,9 @@ class TrafficDetector:
         self.is_custom_model = False
         self._trackers: Dict[str, Dict[str, dict]] = {}  # per-camera tracking state
         self._next_id: Dict[str, int] = {}
+        # Track ids restart at 0 with the process; the start time makes the
+        # vehicle_id written to the DB unique across AI restarts.
+        self._epoch = int(time.time())
 
         # Per-camera homography cache: camera_id -> (raw_points_dict, 3x3 matrix).
         # Recomputed only when the stored calibration for that camera changes,
@@ -238,7 +255,8 @@ class TrafficDetector:
     # frame started a new track, and no speed was ever measured (2026-11-17).
     MATCH_DIST_FACTOR = 1.5   # max centre jump, in multiples of the larger box side
 
-    def _match_track(self, det: dict, tracks: dict, matched: set):
+    def _match_track(self, det: dict, tracks: dict, matched: set,
+                     now: Optional[float] = None):
         """Best existing track for det: highest IoU above IOU_THRESH, else the
         nearest track centre within MATCH_DIST_FACTOR box sizes, of plausible
         size and the same class."""
@@ -258,6 +276,8 @@ class TrafficDetector:
         for tid, track in tracks.items():
             if tid in matched or track.get('class') != det.get('class'):
                 continue
+            if now is not None and now - track['time'] > self.TRACK_TTL:
+                continue  # a stationary track kept past the normal TTL
             t = track['bbox']
             pa = max(t['width'] * t['height'], 1e-6)
             ca = max(b['width'] * b['height'], 1e-6)
@@ -269,6 +289,34 @@ class TrafficDetector:
                 best_d, best_id = d, tid
         return best_id
 
+    def _prune(self, tracks: dict, now: float) -> None:
+        for tid in [tid for tid, t in tracks.items()
+                    if now - t['time'] > (self.STATIONARY_TTL if t.get('stationary')
+                                          else self.TRACK_TTL)]:
+            del tracks[tid]
+
+    def _note_motion(self, track: dict, det: dict) -> None:
+        """Attach the vehicle id and the stationary flag to det."""
+        window = track.get('speeds') or []
+        if len(window) >= self.MIN_SPEED_SAMPLES:
+            med = statistics.median(window)
+            if med < self.STATIONARY_KMH:
+                track['stationary'] = True
+            elif med >= self.MOVING_KMH:
+                track['stationary'] = False
+        det['vehicle_id'] = track['vid']
+        det['stationary'] = bool(track.get('stationary'))
+
+    def _new_track(self, camera_id: str, tracks: dict, det: dict, now: float) -> None:
+        n = self._next_id.get(camera_id, 0)
+        self._next_id[camera_id] = n + 1
+        tracks[str(n)] = {'bbox': det['bbox'], 'time': now, 'class': det['class'],
+                          'vid': f"{camera_id}-{self._epoch}-{n}"}
+        self._note_direction(tracks[str(n)], det)  # records first full sighting
+        det['vehicle_id'] = tracks[str(n)]['vid']
+        det['stationary'] = False
+        det['new_vehicle'] = True
+
     def _update_tracks(self, camera_id: str, detections: list, ppm: float,
                        now: Optional[float] = None) -> None:
         """Match detections to existing tracks; attach speed; prune stale tracks.
@@ -279,19 +327,17 @@ class TrafficDetector:
         now    = now or time.time()
         tracks = self._trackers.setdefault(camera_id, {})
 
-        # Prune tracks older than TTL
-        stale = [tid for tid, t in tracks.items() if now - t['time'] > self.TRACK_TTL]
-        for tid in stale:
-            del tracks[tid]
+        self._prune(tracks, now)
 
         matched: set[str] = set()
         for det in detections:
-            best_id = self._match_track(det, tracks, matched)
+            best_id = self._match_track(det, tracks, matched, now)
 
             if best_id and now <= tracks[best_id]['time']:
                 # Older than what this track already holds (two frames were in
                 # flight and arrived out of order): skip, keep the newer state.
                 matched.add(best_id)
+                self._note_motion(tracks[best_id], det)
                 continue
             if best_id:
                 track = tracks[best_id]
@@ -303,14 +349,12 @@ class TrafficDetector:
                         det['speed'] = smoothed
                         det['speed_stable'] = self._speed_stable(track)
                 self._note_direction(track, det)
+                self._note_motion(track, det)
                 track['bbox'] = det['bbox']
                 track['time'] = now
                 matched.add(best_id)
             else:
-                new_id = str(self._next_id.get(camera_id, 0))
-                self._next_id[camera_id] = int(new_id) + 1
-                tracks[new_id] = {'bbox': det['bbox'], 'time': now, 'class': det['class']}
-                self._note_direction(tracks[new_id], det)  # records first full sighting
+                self._new_track(camera_id, tracks, det, now)
 
     # ── Homography (perspective-corrected) speed ──────────────────────────────
     # Raw pixel-distance speed (_update_tracks above) is systematically wrong
@@ -378,18 +422,17 @@ class TrafficDetector:
         now    = now or time.time()
         tracks = self._trackers.setdefault(camera_id, {})
 
-        stale = [tid for tid, t in tracks.items() if now - t['time'] > self.TRACK_TTL]
-        for tid in stale:
-            del tracks[tid]
+        self._prune(tracks, now)
 
         matched: set[str] = set()
         for det in detections:
-            best_id = self._match_track(det, tracks, matched)
+            best_id = self._match_track(det, tracks, matched, now)
 
             if best_id and now <= tracks[best_id]['time']:
                 # Older than what this track already holds (two frames were in
                 # flight and arrived out of order): skip, keep the newer state.
                 matched.add(best_id)
+                self._note_motion(tracks[best_id], det)
                 continue
             if best_id:
                 track = tracks[best_id]
@@ -403,14 +446,12 @@ class TrafficDetector:
                         det['speed_stable'] = self._speed_stable(track)
                         det['speed_source'] = 'homography'
                 self._note_direction(track, det)
+                self._note_motion(track, det)
                 track['bbox'] = det['bbox']
                 track['time'] = now
                 matched.add(best_id)
             else:
-                new_id = str(self._next_id.get(camera_id, 0))
-                self._next_id[camera_id] = int(new_id) + 1
-                tracks[new_id] = {'bbox': det['bbox'], 'time': now, 'class': det['class']}
-                self._note_direction(tracks[new_id], det)  # records first full sighting
+                self._new_track(camera_id, tracks, det, now)
 
     def detect(self, image_bytes: bytes, confidence: float = None,
                camera_id: str = "default", pixels_per_meter: float = 0.0,

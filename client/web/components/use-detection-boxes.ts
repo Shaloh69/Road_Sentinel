@@ -30,6 +30,8 @@ interface DetectionEvent {
   bbox_y: number;
   bbox_width: number;
   bbox_height: number;
+  // Parked vehicle's one marker row: kept for counting, never drawn.
+  stationary?: boolean | number;
 }
 
 /**
@@ -99,7 +101,8 @@ export function useDetectionBoxes(cameras: CameraLike[]) {
     const onDetection = (event: { type: string; data: DetectionEvent }) => {
       const det = event.data;
 
-      if (!det || det.bbox_width <= 0 || det.bbox_height <= 0) return;
+      if (!det || det.stationary || det.bbox_width <= 0 || det.bbox_height <= 0)
+        return;
 
       // Scale from frame pixels to percentages using the camera's own declared
       // resolution, so a camera swap does not silently misplace every box.

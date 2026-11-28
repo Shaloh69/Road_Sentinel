@@ -51,8 +51,9 @@ router.post("/", async (req: Request, res: Response) => {
 
     const sql = `
       INSERT INTO detections
-        (camera_id, vehicle_type, speed, confidence, bbox_x, bbox_y, bbox_width, bbox_height, direction, lane_number)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (camera_id, vehicle_type, speed, confidence, bbox_x, bbox_y, bbox_width, bbox_height, direction, lane_number,
+         vehicle_id, stationary)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `;
     const result = await query<{ insertId: number }>(sql, [
       d.camera_id,
@@ -65,6 +66,8 @@ router.post("/", async (req: Request, res: Response) => {
       d.bbox_height,
       d.direction ?? null,
       d.lane_number ?? null,
+      d.vehicle_id ? String(d.vehicle_id).slice(0, 64) : null,
+      d.stationary ? 1 : 0,
     ]);
 
     const saved: Detection = {

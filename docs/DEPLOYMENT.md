@@ -195,6 +195,8 @@ PI_AGENT_TOKEN=<token> bash setup_pi4.sh https://<node-url>.trycloudflare.com ""
 | Client | `http://localhost:3000` |
 | Public status page | `http://localhost:3000/status` |
 | Pis online | Admin Terminal in the dashboard — both should show ONLINE |
+| Vehicle counts | Counts are DISTINCT vehicles, not detection rows: each row carries the AI tracker's `vehicle_id` (`server/node-service/src/database/vehicles.ts`). A parked car (median speed under 3 km/h, never above 8) gets one `stationary=1` marker row and is then left out of counts, boxes, recordings and the signs. Restarting the AI service gives vehicles in view a new id, so expect at most one extra count per vehicle then |
+| Speed calibration | After saving one in the Cameras page Calibration Tool, restart that camera's sender on its Pi (`sudo systemctl restart roadsentinel-camera`): the sender reads `homography_points` only at startup |
 
 ## Known blockers
 

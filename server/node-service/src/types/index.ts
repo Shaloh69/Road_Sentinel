@@ -40,6 +40,10 @@ export interface Detection {
   bbox_height: number;
   direction?: string;
   lane_number?: number;
+  // AI tracker id: every row for one passing vehicle shares it.
+  vehicle_id?: string | null;
+  // Tracked vehicle measured at walking pace or less (parked).
+  stationary?: boolean;
 }
 
 // Bounding box
