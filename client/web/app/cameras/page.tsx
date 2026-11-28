@@ -285,7 +285,11 @@ export default function CamerasPage() {
                   }
                   label="Pixels Per Meter (PPM)"
                   type="number"
-                  value={String(formState.pixels_per_meter ?? 25.5)}
+                  // FLOAT column: 8.6 comes back as 8.600000381469727.
+                  value={String(
+                    Math.round((formState.pixels_per_meter ?? 25.5) * 1000) /
+                      1000,
+                  )}
                   onChange={(e) =>
                     setFormState((s) => ({
                       ...s,

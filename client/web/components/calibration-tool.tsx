@@ -15,6 +15,22 @@ const API = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001";
 
 const POINT_LABELS = ["Top-left", "Top-right", "Bottom-right", "Bottom-left"];
 
+// True when the 4 points, in click order, outline a proper (convex) shape.
+// Clicking two corners in the wrong order makes the outline cross itself (a
+// bowtie), and the perspective transform solved from it gives nonsense speeds
+// — CAM-A-001 was saved that way on 2026-11-28, Bottom-right left of
+// Bottom-left. Every turn around a convex outline bends the same way.
+function isConvexOutline(p: Point[]): boolean {
+  const turns = p.map((a, i) => {
+    const b = p[(i + 1) % 4];
+    const c = p[(i + 2) % 4];
+
+    return (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+  });
+
+  return turns.every((t) => t > 0) || turns.every((t) => t < 0);
+}
+
 interface Point {
   x: number;
   y: number;
@@ -112,6 +128,13 @@ export function CalibrationTool({
 
       return;
     }
+    if (!isConvexOutline(points)) {
+      setMessage(
+        "Those 4 points cross over each other, so two were clicked out of order. Click Start over and mark them in order: Top-left, Top-right, Bottom-right, Bottom-left.",
+      );
+
+      return;
+    }
     setSaving(true);
     setMessage(null);
     const homography_points: HomographyPoints = {
@@ -184,6 +207,13 @@ export function CalibrationTool({
             <p className="text-xs text-success">
               Showing this camera&apos;s saved calibration. To redo it, click
               Start over, place 4 new points and save.
+            </p>
+          )}
+          {points.length === 4 && !isConvexOutline(points) && (
+            <p className="text-xs text-danger">
+              These points cross over each other (two corners are out of order),
+              so speeds from them are wrong. Click Start over and mark them in
+              order.
             </p>
           )}
           {/* Click-to-place-point on a live image has no meaningful keyboard
