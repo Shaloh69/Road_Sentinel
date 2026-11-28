@@ -177,6 +177,81 @@ python mine_hard_negatives.py accept mined/ --dataset <dataset_root>
 
 Target: negatives at **10–20%** of the training set, per the finding above.
 
+### 2b. Mine labelled night frames from the recordings — `training/mine_night_frames.py`
+
+Added 2026-11-29. The cameras' own 5-minute recordings
+(`E:\RoadSentinel\media\recordings`) are real night footage of this road, so
+they supply both kinds of example the model lacks: phantoms (as background) and
+real night vehicles (as labels).
+
+1. `scan` replays each recording through the DEPLOYED tracker and keeps
+   positives (a tracker-confirmed moving vehicle, nothing ambiguous in the
+   frame) and negatives (nothing moving or ambiguous). It skips frames carrying
+   the recorder's burned-in boxes: training on those would teach "yellow
+   rectangle = vehicle". On B's early clips that was up to 85% of frames.
+2. `assist` re-detects each candidate at confidence 0.10 and lists boxes the
+   tracker did not report, because the model scores far or dark vehicles there.
+3. A human reviews contact sheets. Static tracks: parked vehicle or phantom.
+   Extra boxes: vehicle or not. Every frame: is any visible vehicle still
+   unlabelled? If so the frame is dropped. Wrong tracker labels (people, the
+   house, a helmet, the clock overlay) are marked not-vehicle so they teach
+   background.
+4. `build` writes YOLO labels, splitting by recording.
+
+First run (night of 2026-11-28, 21 recordings; the 4 replay-test recordings
+held out): 282 candidates, 171 kept after review, 156 boxes (truck 96 —
+mostly the same two parked pickups — car 31, motorcycle 29), 37 pure
+background frames. Classes follow `acquire_datasets.py` NAME_MAP (tricycle
+and scooter -> motorcycle, pickup and van -> truck).
+
+What the review found, recorded because it bounds what this data can do:
+
+* **Many "empty" frames contained moving vehicles the model never detected,
+  even at 0.10** — headlights, motion-blurred motorcycles. Those are the
+  model's real misses at night. They were DROPPED, not labelled: a box drawn
+  by eye from a contact sheet is not accurate enough. Labelling them in a real
+  tool (CVAT / Label Studio / Roboflow) is the highest-value next step.
+* Camera B's far end almost always shows parked cars; a frame was usable only
+  when they were labelled.
+
+**Fine-tune on it (2026-11-29) — `training/finetune_night.py`.** Starting from the deployed
+`vehicle_yolo26n_20260203_032528/best.pt`, not from scratch: train = base
+train + night train oversampled ×4; val = base valid + night valid. 30 epochs,
+SGD lr0 0.002, lrf 0.1, warmup 1, close_mosaic 5, imgsz 640, batch 16, seed 0;
+1.2 h on the 3060 Ti; best epoch 28. Output:
+`models/runs/vehicle/vehicle_yolo26n_night_20261129/weights/best.pt`.
+
+The combined val mAP50 barely moved (0.904 at epoch 1 → 0.912), because about
+1,000 of its boxes are daytime. Scored per set, old weights vs new:
+
+| Set | Old P / R | New P / R | Old mAP50 / 50-95 | New mAP50 / 50-95 |
+|---|---|---|---|---|
+| base valid | 0.772 / 0.916 | 0.832 / 0.862 | 0.900 / 0.695 | 0.908 / 0.694 |
+| base test | 0.759 / 0.797 | 0.832 / 0.786 | 0.823 / 0.643 | 0.838 / 0.644 |
+| night valid (14 img) | 0.076 / 0.667 | 0.959 / 0.944 | 0.225 / 0.212 | 0.948 / 0.856 |
+
+So the daytime sets show no forgetting. The night score is large but comes from
+14 images of the same scene, taken on the same nights as the training frames
+(other recordings), so treat it as an upper bound.
+
+The more honest test is a replay of the 4 held-out recordings through the full
+tracker (confirmation rule, Node count), reviewed by eye:
+
+| Recording | Old count | New count |
+|---|---|---|
+| 56706ae9 (B) | 3 | 1 |
+| d4d05a01 (B) | 10 | 21 |
+| 8d2dc71c (A) | 5 | 14 |
+| c4f266f6 (A) | 8 | 14 |
+| barrier clip ea968557 | 0 | 0 |
+
+By eye: old model, 24 of 26 counted were real; new model, about 44–46 of 50.
+The new errors are mostly **pedestrians** counted as vehicles (2), one dark
+object on the road, and two cars that split into two tracks. Many real
+motorcycles are still missed (seen for only 1–3 frames, or never detected). Next
+data round: label pedestrians as background, and label the missed headlights in
+a real labelling tool.
+
 ### 3. Train
 
 On irm-pc (RTX 3060 Ti, 8 GB). Verified present: torch 2.5.1+cu121, CUDA
