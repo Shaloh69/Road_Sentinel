@@ -17,6 +17,7 @@ Usage:
 
 import argparse
 import asyncio
+import heapq
 import json
 import logging
 import os
@@ -469,6 +470,128 @@ class NodeForwarder:
 # capture loop (fire-and-forget tasks, same pattern as ai_task/frame push)
 # so recording never throttles the live capture rate. No-op when disabled.
 
+def draw_boxes(frame, boxes):
+    """Return a COPY of frame with boxes drawn. boxes: (bbox, label, conf,
+    speed) tuples. Never draw on `frame` itself: the same array goes to the AI
+    and the recorder, which would then see our own rectangles."""
+    if not boxes:
+        return frame
+    out = frame.copy()
+    for bbox, label, conf, speed in boxes:
+        x, y = int(bbox.get("x", 0)), int(bbox.get("y", 0))
+        w, h = int(bbox.get("width", 0)), int(bbox.get("height", 0))
+        if w <= 0 or h <= 0:
+            continue
+        text = f"{label} {conf * 100:.0f}%" + (f" {speed:.0f} km/h" if speed else "")
+        cv2.rectangle(out, (x, y), (x + w, y + h), (0, 200, 255), 2)
+        (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+        ty = max(th + 4, y)
+        cv2.rectangle(out, (x, ty - th - 4), (x + tw + 4, ty), (0, 200, 255), -1)
+        cv2.putText(out, text, (x + 2, ty - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1)
+    return out
+
+
+def boxes_of(result: dict) -> list:
+    """Drawable boxes from an AI result; parked vehicles are left out."""
+    return [
+        (d.get("bbox") or {}, d.get("class", "vehicle"), d.get("confidence", 0), d.get("speed"))
+        for d in result.get("detections") or [] if not d.get("stationary")
+    ]
+
+
+class Playout:
+    """Smooth live view for --live-sync (server-side ingest).
+
+    Frames reach the server in bursts: measured through the Pi relay and a
+    DERP-relayed hotspot (2026-11-28), arrival wandered up to ~1 s from the
+    camera's own frame clock, with gaps from 48 ms (median) to 700 ms. Pushing
+    frames as they arrive shows that jitter as stutter. Each frame is instead
+    released at its CAMERA time (stream PTS) plus a delay sized to the recent
+    lateness (95th percentile + 50 ms, capped at MAX_DELAY), so playback runs
+    at the camera's even 15 fps a fraction of a second behind real time.
+    """
+    MIN_DELAY = 0.15
+    MAX_DELAY = 1.0     # the agreed ceiling for live-view lag
+    WINDOW    = 20.0    # seconds of history for the clock anchor and lateness
+
+    def __init__(self):
+        self._heap: list = []
+        self._seq = 0
+        self._hist: deque = deque()      # (arrival, arrival - pts)
+        self._anchor = None              # min(arrival - pts): the zero-delay clock
+        self.delay = self.MIN_DELAY
+        self._last_pushed = -1.0
+        self._event = asyncio.Event()
+        self.camera_id = ""
+        self._shown = self._late = self._stale = 0
+        self._stat_at = time.monotonic()
+
+    def reset(self) -> None:
+        """New stream (reconnect): its PTS restart, so the history is useless."""
+        self._hist.clear()
+        self._heap.clear()
+        self._anchor = None
+        self._last_pushed = -1.0
+
+    def note(self, pts: float, arrival: float) -> None:
+        """Record a frame's arrival (every frame, in read order)."""
+        self._hist.append((arrival, arrival - pts))
+        while self._hist and arrival - self._hist[0][0] > self.WINDOW:
+            self._hist.popleft()
+        offs = [o for _, o in self._hist]
+        self._anchor = min(offs)
+        late = sorted(o - self._anchor for o in offs)
+        p95 = late[int(len(late) * 0.95)] if len(late) > 1 else 0.0
+        self.delay = min(self.MAX_DELAY, max(self.MIN_DELAY, p95 + 0.05))
+
+    def add(self, pts: float, jpeg: bytes) -> None:
+        if self._anchor is None:
+            return
+        due = min(self._anchor + pts + self.delay, time.time() + self.MAX_DELAY)
+        if due < time.time():
+            self._late += 1   # arrived (or was analysed) after its slot
+        self._seq += 1
+        heapq.heappush(self._heap, (due, self._seq, pts, jpeg))
+        self._event.set()
+
+    async def run(self, push, shutdown: asyncio.Event) -> None:
+        """Release frames on time, in camera order, via `push(jpeg)`."""
+        while not shutdown.is_set():
+            if not self._heap:
+                self._event.clear()
+                try:
+                    await asyncio.wait_for(self._event.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            wait = self._heap[0][0] - time.time()
+            if wait > 0:
+                self._event.clear()
+                try:
+                    # Wakes early if a frame due sooner is added meanwhile.
+                    await asyncio.wait_for(self._event.wait(), timeout=wait)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            _, _, pts, jpeg = heapq.heappop(self._heap)
+            if pts <= self._last_pushed:
+                self._stale += 1
+                continue  # older than a frame already shown (AI finished it late)
+            self._last_pushed = pts
+            self._shown += 1
+            now_m = time.monotonic()
+            if now_m - self._stat_at >= 10:
+                log.info("[%s] live: %.1f fps shown, delay %.2fs, late %d, stale %d",
+                         self.camera_id, self._shown / (now_m - self._stat_at),
+                         self.delay, self._late, self._stale)
+                self._shown = self._late = self._stale = 0
+                self._stat_at = now_m
+            try:
+                await push(jpeg)
+            except Exception as exc:
+                log.debug("live push error: %s", exc)
+
+
 class Recorder:
     def __init__(
         self,
@@ -559,24 +682,10 @@ class Recorder:
     BOX_HOLD_SECS = 1.5  # results arrive ~1/s on 4G; hold boxes until the next
 
     def _draw_boxes(self, frame):
-        """Return a COPY with the latest detections drawn. Never draw on `frame`
-        itself: the same array goes on to the live view and to the AI, which
-        would then be detecting our own rectangles."""
+        """Return a COPY with the latest detections drawn (see draw_boxes)."""
         if not self._boxes or time.monotonic() - self._boxes_at > self.BOX_HOLD_SECS:
             return frame
-        out = frame.copy()
-        for bbox, label, conf, speed in self._boxes:
-            x, y = int(bbox.get("x", 0)), int(bbox.get("y", 0))
-            w, h = int(bbox.get("width", 0)), int(bbox.get("height", 0))
-            if w <= 0 or h <= 0:
-                continue
-            text = f"{label} {conf * 100:.0f}%" + (f" {speed:.0f} km/h" if speed else "")
-            cv2.rectangle(out, (x, y), (x + w, y + h), (0, 200, 255), 2)
-            (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
-            ty = max(th + 4, y)
-            cv2.rectangle(out, (x, ty - th - 4), (x + tw + 4, ty), (0, 200, 255), -1)
-            cv2.putText(out, text, (x + 2, ty - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1)
-        return out
+        return draw_boxes(frame, self._boxes)
 
     def _start_segment(self, frame) -> None:
         h, w = frame.shape[:2]
@@ -1209,6 +1318,8 @@ async def run(
     record_dir: str = "~/roadsentinel/recordings",
     record_segment_secs: float = 300.0,
     adaptive_sampling: bool = True,
+    discovery: bool = True,
+    live_sync: bool = False,
 ):
     stats    = Stats(camera_id)
     shutdown = asyncio.Event()
@@ -1225,10 +1336,13 @@ async def run(
         shutdown.set()
 
     loop = asyncio.get_running_loop()
-    loop.add_signal_handler(signal.SIGTERM, _handle_signal)
-    loop.add_signal_handler(signal.SIGINT,  _handle_signal)
+    try:
+        loop.add_signal_handler(signal.SIGTERM, _handle_signal)
+        loop.add_signal_handler(signal.SIGINT,  _handle_signal)
+    except NotImplementedError:
+        pass  # Windows (server-side ingest): stopping the task ends the process
 
-    ai_connector   = aiohttp.TCPConnector(limit=2,  keepalive_timeout=30)
+    ai_connector   = aiohttp.TCPConnector(limit=AI_IN_FLIGHT, keepalive_timeout=30)
     node_connector = aiohttp.TCPConnector(limit=10, keepalive_timeout=30)
     # Recording uploads get their own pool. They used ai_session, whose limit=2
     # pool a 19 MB segment held for minutes on 4G, so detection requests queued
@@ -1336,6 +1450,12 @@ async def run(
 
             asyncio.create_task(frame_push_loop())
 
+            playout: Optional[Playout] = None
+            if live_sync and forwarder:
+                playout = Playout()
+                playout.camera_id = camera_id
+                asyncio.create_task(playout.run(forwarder._push_raw, shutdown))
+
             consecutive_failures = 0
 
             while not shutdown.is_set():
@@ -1350,8 +1470,10 @@ async def run(
                     log.error("[%s] Camera open failed (%d): %s",
                               camera_id, consecutive_failures, exc)
 
-                    # Trigger auto-discovery after N consecutive failures
-                    if consecutive_failures >= DISCOVERY_AFTER_FAILURES:
+                    # Trigger auto-discovery after N consecutive failures. Off
+                    # for the server-side ingest: it reads through the Pi's
+                    # relay, which finds the camera on the camera's own LAN.
+                    if discovery and consecutive_failures >= DISCOVERY_AFTER_FAILURES:
                         log.info("[%s] %d consecutive failures — starting auto-discovery …",
                                  camera_id, consecutive_failures)
                         new_url = await asyncio.get_event_loop().run_in_executor(
@@ -1388,8 +1510,15 @@ async def run(
                 ai_inflight = 0
                 sampler = AdaptiveSampler(enabled=adaptive_sampling)
 
-                async def ai_task(jpeg_bytes: bytes, captured_at: float):
-                    nonlocal ai_inflight
+                last_boxes: list = []
+                last_boxes_at = 0.0
+
+                def live_frame(frame, boxes) -> bytes:
+                    return encode_live(draw_boxes(frame, boxes))
+
+                async def ai_task(jpeg_bytes: bytes, captured_at: float,
+                                  frame=None, pts: Optional[float] = None):
+                    nonlocal ai_inflight, last_boxes, last_boxes_at
                     try:
                         result = await post_frame(
                             ai_session, ai_url, camera_id, jpeg_bytes,
@@ -1400,6 +1529,14 @@ async def run(
                             captured_at=captured_at,
                         )
                         stats.record_send(True)
+                        if playout is not None and frame is not None:
+                            # Boxes drawn on the very frame they were detected
+                            # in, so they move with the vehicle instead of a
+                            # frame behind it. Before forwarding to Node, which
+                            # is slower and not needed for the picture.
+                            last_boxes, last_boxes_at = boxes_of(result), time.monotonic()
+                            playout.add(pts, await asyncio.get_event_loop().run_in_executor(
+                                None, live_frame, frame, last_boxes))
                         # Parked vehicles are ignored everywhere but the
                         # forwarder (which posts their one stationary marker):
                         # no burned-in box, no "vehicle active" sampling.
@@ -1418,8 +1555,19 @@ async def run(
                     except Exception as exc:
                         log.debug("[%s] AI POST error: %s", camera_id, exc)
                         stats.record_send(False)
+                        if playout is not None and frame is not None:
+                            playout.add(pts, await asyncio.get_event_loop().run_in_executor(
+                                None, live_frame, frame, []))
                     finally:
                         ai_inflight -= 1
+
+                if playout is not None:
+                    playout.reset()
+                # Camera clock for this connection: first frame's arrival minus
+                # its PTS. Speeds then use the camera's own frame spacing, not
+                # bursty network arrival times.
+                clock_anchor: Optional[float] = None
+                last_pts = -1.0
 
                 try:
                     while not shutdown.is_set():
@@ -1432,6 +1580,19 @@ async def run(
                         if not ret or frame is None:
                             log.warning("[%s] Frame read failed — reconnecting", camera_id)
                             break
+
+                        pts = None
+                        if live_sync:
+                            arrival = captured_at
+                            pts = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+                            if clock_anchor is None or pts < last_pts or pts > last_pts + 5:
+                                if clock_anchor is not None and playout is not None:
+                                    playout.reset()  # PTS jumped: treat as a new stream
+                                clock_anchor = arrival - pts
+                            last_pts = pts
+                            captured_at = clock_anchor + pts
+                            if playout is not None:
+                                playout.note(pts, arrival)
 
                         if recorder:
                             recorder.add_frame(frame)
@@ -1451,7 +1612,7 @@ async def run(
                             continue
 
                         # Enqueue latest frame for sequential push (drops stale if busy)
-                        if forwarder:
+                        if forwarder and playout is None:
                             _now = time.monotonic()
                             # 0.75x tolerance: the camera also runs at ~30 fps, so
                             # frame gaps jitter around exactly FRAME_PUSH_INTERVAL.
@@ -1477,11 +1638,20 @@ async def run(
                         # a vehicle was seen recently; throttled during idle stretches).
                         if ai_inflight < AI_IN_FLIGHT and sampler.should_sample():
                             ai_inflight += 1
-                            asyncio.create_task(ai_task(jpeg, captured_at))
+                            asyncio.create_task(ai_task(jpeg, captured_at, frame, pts))
                         else:
                             stats.record_drop()
+                            if playout is not None:
+                                # Not analysed (AI busy): still shown, with the
+                                # latest boxes while they are fresh.
+                                boxes = last_boxes if time.monotonic() - last_boxes_at < 0.5 else []
+                                playout.add(pts, await asyncio.get_event_loop().run_in_executor(
+                                    None, live_frame, frame, boxes))
 
                         stats.log_if_due()
+
+                        if live_sync:
+                            continue  # cap.read() already paces at the camera's rate
 
                         elapsed = time.monotonic() - frame_start
                         sleep_t = FRAME_INTERVAL - elapsed
@@ -1519,7 +1689,7 @@ async def run(
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 def main():
-    global TARGET_FPS, FRAME_INTERVAL, JPEG_QUALITY, LIVE_WIDTH
+    global TARGET_FPS, FRAME_INTERVAL, JPEG_QUALITY, LIVE_WIDTH, AI_IN_FLIGHT
 
     parser = argparse.ArgumentParser(
         description="Road Sentinel camera frame sender — Pi 4 & Pi 5",
@@ -1594,8 +1764,18 @@ scan to locate the camera's new DHCP IP, then switches the RTSP URL silently.
                              "throttling AI calls during idle/no-vehicle stretches to cut load; "
                              "never affects the live-view frame rate, and always samples at full "
                              "rate while a vehicle has been seen recently)")
+    parser.add_argument("--no-discovery", action="store_true",
+                        help="Never scan this machine's LAN for the camera. For the "
+                             "server-side ingest, which reads through a Pi's camera_relay.py.")
+    parser.add_argument("--live-sync", action="store_true",
+                        help="Server-side ingest mode: analyse every frame, draw each "
+                             "frame's own boxes into the live view, and play it out "
+                             "smoothly by camera time (see Playout).")
+    parser.add_argument("--ai-in-flight", type=int, default=AI_IN_FLIGHT,
+                        help=f"AI requests at once (default: {AI_IN_FLIGHT})")
     args = parser.parse_args()
 
+    AI_IN_FLIGHT   = args.ai_in_flight
     TARGET_FPS     = args.fps
     FRAME_INTERVAL = 1.0 / TARGET_FPS
     JPEG_QUALITY   = args.quality
@@ -1630,6 +1810,8 @@ scan to locate the camera's new DHCP IP, then switches the RTSP URL silently.
         record_dir           = args.record_dir,
         record_segment_secs  = args.record_segment_secs,
         adaptive_sampling    = not args.no_adaptive_sampling,
+        discovery            = not args.no_discovery,
+        live_sync            = args.live_sync,
     ))
 
 

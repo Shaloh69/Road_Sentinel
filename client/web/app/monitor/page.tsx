@@ -2,11 +2,9 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Card, CardBody } from "@heroui/card";
-import { Switch } from "@heroui/switch";
 import { Select, SelectItem } from "@heroui/select";
 
 import { VideoFeed } from "@/components/video-feed";
-import { useDetectionBoxes } from "@/components/use-detection-boxes";
 import { getSocket } from "@/lib/socket";
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001";
@@ -58,14 +56,7 @@ export default function MonitorPage() {
   const [log, setLog] = useState<LogEntry[]>([]);
   const [speeds, setSpeeds] = useState<Record<string, number | undefined>>({});
   const [counts, setCounts] = useState<Record<string, number>>({});
-  // On by default: this is the page people open to watch detections, and an
-  // off-by-default switch read as "boxes are broken" (2026-10-27).
-  const [showBoxes, setShowBoxes] = useState(true);
   const [viewMode, setViewMode] = useState("grid");
-  // Shared with the dashboard so the two cannot drift. Also accumulates:
-  // detections arrive one event per vehicle, so the previous single-box state
-  // showed only the most recent one and flickered between vehicles.
-  const boxes = useDetectionBoxes(cameras);
   const logRef = useRef<HTMLDivElement>(null);
 
   // Fetch cameras list
@@ -147,10 +138,7 @@ export default function MonitorPage() {
     return () => {
       cameras.forEach((cam) => socket.emit("unsubscribe_camera", cam.id));
       socket.off("connect", handleConnect);
-      // Remove only OUR handlers. The socket is shared: a bare
-      // socket.off("detection") also removed useDetectionBoxes' listener,
-      // and since this effect re-runs on every camera refresh, Live Monitor
-      // drew no boxes while its log and counter (re-added here) kept working.
+      // Remove only OUR handlers: the socket is shared.
       socket.off("detection", handleDetection);
       socket.off("camera_status", handleStatus);
     };
@@ -183,13 +171,6 @@ export default function MonitorPage() {
         <CardBody className="p-4">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-6">
-              <Switch
-                color="primary"
-                isSelected={showBoxes}
-                onValueChange={setShowBoxes}
-              >
-                <span className="text-fg-muted">Bounding Boxes</span>
-              </Switch>
               <Select
                 className="max-w-xs"
                 classNames={{
@@ -236,13 +217,16 @@ export default function MonitorPage() {
           {cameras.map((cam) => (
             <VideoFeed
               key={cam.id}
-              boundingBoxes={boxes[cam.id] ?? []}
               cameraId={cam.id}
               cameraName={`${cam.name} — ${cam.location}`}
               fps={cam.fps ?? 30}
               isLive={cam.status === "online"}
               latency={0}
-              showBoundingBoxes={showBoxes}
+              // Boxes are drawn INTO the video on the server, on the frame
+              // they were detected in (camera_sender --live-sync). A browser
+              // overlay from 1/s detection events lagged the vehicle and,
+              // on top of the drawn boxes, put two boxes on every vehicle.
+              showBoundingBoxes={false}
               videoUrl={cam.status === "online" ? streamUrl(cam.id) : undefined}
             />
           ))}

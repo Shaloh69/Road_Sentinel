@@ -62,6 +62,14 @@ class TrafficDetector:
     MIN_DT = 0.08       # below this, timing noise dominates the measurement
     MAX_DT = 1.50       # above this, association across the gap is unreliable
 
+    # Speed is measured against the track's position about this long ago, not
+    # the previous frame. At the 15 fps the server-side ingest analyses
+    # (2026-11-28), consecutive frames are 67 ms apart — under MIN_DT, so every
+    # pair was rejected — and a vehicle moves only a few pixels per frame, where
+    # box jitter dominates. At the old 1-4 fps the previous frame is already
+    # older than this, so behaviour there is unchanged.
+    SPEED_BASELINE = 0.30
+
     # Nothing on this road travels faster than this. A sample above it is
     # evidence the estimate is wrong, not evidence of a very fast vehicle.
     MAX_PLAUSIBLE_KMH = 120.0
@@ -70,7 +78,7 @@ class TrafficDetector:
     # of the recent window rather than the latest reading. One bad frame pair
     # can no longer become a "critical speeding" incident on its own — which is
     # exactly how the bogus incidents were being generated.
-    SPEED_WINDOW      = 5
+    SPEED_WINDOW      = 7
     # 2, not 3: at the ~1-4 fps the AI actually gets per camera, a vehicle is
     # in view for only a handful of analysed frames, and 3 pairs were almost
     # never reached (2026-11-17: 3 of 300 detections had a speed).
@@ -289,6 +297,24 @@ class TrafficDetector:
                 best_d, best_id = d, tid
         return best_id
 
+    def _speed_ref(self, track: dict, now: float):
+        """(time, bbox) to measure speed against: the newest history entry at
+        least SPEED_BASELINE old, else the oldest one; None if no history."""
+        hist = track.get('hist')
+        if not hist:
+            return None
+        ref = hist[0]
+        for t, b in hist:
+            if now - t >= self.SPEED_BASELINE:
+                ref = (t, b)
+            else:
+                break
+        return ref
+
+    @staticmethod
+    def _remember(track: dict, now: float, bbox: dict) -> None:
+        track.setdefault('hist', deque(maxlen=48)).append((now, bbox))
+
     def _prune(self, tracks: dict, now: float) -> None:
         for tid in [tid for tid, t in tracks.items()
                     if now - t['time'] > (self.STATIONARY_TTL if t.get('stationary')
@@ -312,6 +338,7 @@ class TrafficDetector:
         self._next_id[camera_id] = n + 1
         tracks[str(n)] = {'bbox': det['bbox'], 'time': now, 'class': det['class'],
                           'vid': f"{camera_id}-{self._epoch}-{n}"}
+        self._remember(tracks[str(n)], now, det['bbox'])
         self._note_direction(tracks[str(n)], det)  # records first full sighting
         det['vehicle_id'] = tracks[str(n)]['vid']
         det['stationary'] = False
@@ -341,10 +368,11 @@ class TrafficDetector:
                 continue
             if best_id:
                 track = tracks[best_id]
-                dt    = now - track['time']
-                if self._plausible_pair(track['bbox'], det['bbox'], dt):
+                ref_t, ref_b = self._speed_ref(track, now) or (track['time'], track['bbox'])
+                dt    = now - ref_t
+                if self._plausible_pair(ref_b, det['bbox'], dt):
                     smoothed = self._smoothed_speed(
-                        track, self._center_speed(track['bbox'], det['bbox'], dt, ppm))
+                        track, self._center_speed(ref_b, det['bbox'], dt, ppm))
                     if smoothed is not None:
                         det['speed'] = smoothed
                         det['speed_stable'] = self._speed_stable(track)
@@ -352,6 +380,7 @@ class TrafficDetector:
                 self._note_motion(track, det)
                 track['bbox'] = det['bbox']
                 track['time'] = now
+                self._remember(track, now, det['bbox'])
                 matched.add(best_id)
             else:
                 self._new_track(camera_id, tracks, det, now)
@@ -436,11 +465,12 @@ class TrafficDetector:
                 continue
             if best_id:
                 track = tracks[best_id]
-                dt    = now - track['time']
-                if self._plausible_pair(track['bbox'], det['bbox'], dt):
+                ref_t, ref_b = self._speed_ref(track, now) or (track['time'], track['bbox'])
+                dt    = now - ref_t
+                if self._plausible_pair(ref_b, det['bbox'], dt):
                     smoothed = self._smoothed_speed(
                         track,
-                        self._homography_speed(matrix, track['bbox'], det['bbox'], dt))
+                        self._homography_speed(matrix, ref_b, det['bbox'], dt))
                     if smoothed is not None:
                         det['speed'] = smoothed
                         det['speed_stable'] = self._speed_stable(track)
@@ -449,6 +479,7 @@ class TrafficDetector:
                 self._note_motion(track, det)
                 track['bbox'] = det['bbox']
                 track['time'] = now
+                self._remember(track, now, det['bbox'])
                 matched.add(best_id)
             else:
                 self._new_track(camera_id, tracks, det, now)
@@ -484,6 +515,10 @@ class TrafficDetector:
                     source=image,
                     conf=conf_threshold,
                     iou=0.45,
+                    # One box per vehicle: NMS across classes, not within each.
+                    # Per-class NMS kept a "car" AND a "truck" box on the same
+                    # vehicle when the model scored both (reported 2026-11-28).
+                    agnostic_nms=True,
                     verbose=False
                 )
             else:
@@ -493,6 +528,7 @@ class TrafficDetector:
                     conf=conf_threshold,
                     iou=0.45,
                     classes=list(self.COCO_VEHICLE_CLASSES.keys()),
+                    agnostic_nms=True,
                     verbose=False
                 )
 

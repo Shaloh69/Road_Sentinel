@@ -7,7 +7,6 @@ import { addToast } from "@heroui/toast";
 
 import { StatCard } from "@/components/stat-card";
 import { VideoFeed } from "@/components/video-feed";
-import { useDetectionBoxes } from "@/components/use-detection-boxes";
 import { AlertCard } from "@/components/alert-card";
 import { CameraStatus } from "@/components/camera-status";
 import { getSocket } from "@/lib/socket";
@@ -74,9 +73,6 @@ export default function Home() {
   const [summary, setSummary] = useState<Summary | null>(null);
   const [cameras, setCameras] = useState<Camera[]>([]);
 
-  // Live detection overlays. Previously hardcoded to [], so the dashboard
-  // feeds could never draw a box no matter what the cameras saw.
-  const detectionBoxes = useDetectionBoxes(cameras);
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -190,8 +186,7 @@ export default function Home() {
 
     return () => {
       socket.off("incident");
-      // Only our own handlers: the socket is shared, and a bare
-      // off("detection") would also remove useDetectionBoxes' listener.
+      // Only our own handlers: the socket is shared.
       socket.off("detection", handleDetection);
       socket.off("camera_status", handleStatus);
     };
@@ -317,7 +312,6 @@ export default function Home() {
         </div>
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <VideoFeed
-            boundingBoxes={detectionBoxes[camA?.id ?? "CAM-A-001"] ?? []}
             cameraId={camA?.id ?? "CAM-A-001"}
             cameraName={
               camA
@@ -327,11 +321,10 @@ export default function Home() {
             fps={camA?.fps ?? 30}
             isLive={camA?.status === "online"}
             latency={42}
-            showBoundingBoxes={true}
+            showBoundingBoxes={false} // boxes are drawn into the video (see monitor page)
             videoUrl={camA ? streamUrl(camA.id) : undefined}
           />
           <VideoFeed
-            boundingBoxes={detectionBoxes[camB?.id ?? "CAM-B-002"] ?? []}
             cameraId={camB?.id ?? "CAM-B-002"}
             cameraName={
               camB
@@ -341,7 +334,7 @@ export default function Home() {
             fps={camB?.fps ?? 30}
             isLive={camB?.status === "online"}
             latency={38}
-            showBoundingBoxes={true}
+            showBoundingBoxes={false} // boxes are drawn into the video (see monitor page)
             videoUrl={camB ? streamUrl(camB.id) : undefined}
           />
         </div>

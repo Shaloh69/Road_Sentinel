@@ -1,4 +1,4 @@
-# Road Sentinel - register the three services as Windows Scheduled Tasks.
+# Road Sentinel - register the services as Windows Scheduled Tasks.
 #
 # Why scheduled tasks rather than `Start-Process`: a process started from an
 # SSH session dies when that session ends, because it belongs to the session's
@@ -80,9 +80,17 @@ Register-RSTask -Name "RoadSentinel-Client" `
     -Arguments "run dev" `
     -WorkDir "$Repo\client\web"
 
+# Server-side camera ingest: one camera_sender --live-sync per camera, reading
+# each camera's H.264 stream through its Pi's camera_relay.py (cameras listed in
+# server\ingest\cameras.env, gitignored). See run_ingest.py in that folder.
+Register-RSTask -Name "RoadSentinel-Ingest" `
+    -Exe "$Repo\server\ingest\venv\Scripts\python.exe" `
+    -Arguments "-u run_ingest.py" `
+    -WorkDir "$Repo\server\ingest"
+
 Write-Output ""
 Write-Output "Starting them now..."
-foreach ($t in @("RoadSentinel-AI", "RoadSentinel-Node", "RoadSentinel-Client")) {
+foreach ($t in @("RoadSentinel-AI", "RoadSentinel-Node", "RoadSentinel-Client", "RoadSentinel-Ingest")) {
     Start-ScheduledTask -TaskName $t
     Write-Output "  started: $t"
 }

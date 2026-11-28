@@ -183,6 +183,35 @@ To override the server address (e.g. to use a tunnel URL instead of Tailscale):
 PI_AGENT_TOKEN=<token> bash setup_pi4.sh https://<node-url>.trycloudflare.com "" https://<ai-url>.trycloudflare.com
 ```
 
+## Camera ingest (server-side, 15 fps)
+
+Since 2026-11-28 the camera pipeline runs on `irm-pc`, not on the Pis.
+
+```
+camera --H.264 (640x480, 15 fps, ~38 KB/s)--> Pi camera_relay.py :8554
+       --Tailscale--> irm-pc camera_sender.py --live-sync (RoadSentinel-Ingest task)
+       --> AI on every frame --> boxes drawn on that frame --> Playout --> Node MJPEG
+```
+
+- **Why:** the Pis decoded the stream and uploaded JPEGs, which their hotspot
+  uplinks carried at 1-2 fps. The camera's own H.264 substream is ~38 KB/s for
+  15 fps. Measured on irm-pc (2026-11-28): Camera B 14.9 fps, frame gap p95
+  77 ms; Camera A 14.5 fps (its relayed link stalls now and then).
+- **Pi side:** `raspi_scripts/camera/camera_relay.py` (service
+  `roadsentinel-relay`) forwards TCP 8554 to the camera's RTSP 554, accepting
+  only Tailscale peers, and re-runs camera discovery when the camera's DHCP
+  address changes. The old `roadsentinel-camera` sender service is disabled.
+- **Server side:** `server/ingest/run_ingest.py` starts one sender per line of
+  `server/ingest/cameras.env` (gitignored; `CAM-ID=rtsp://user:pass@<pi-tailscale-ip>:8554/...`)
+  and restarts it if it exits. Logs: `server/ingest/logs/<camera>.log`; each
+  sender logs `live: N fps shown, delay Xs` every 10 s.
+- **Smoothness:** `Playout` releases frames by camera time (stream PTS) plus a
+  delay sized to recent network jitter, 0.15-1.0 s.
+- **Boxes** are drawn into the video on the frame they were detected in; the
+  browser no longer overlays its own.
+- **Calibration changes** take effect when that camera's sender restarts:
+  `schtasks /end /tn RoadSentinel-Ingest` then `/run` restarts both.
+
 ## Verifying
 
 | Check | How |
@@ -196,7 +225,7 @@ PI_AGENT_TOKEN=<token> bash setup_pi4.sh https://<node-url>.trycloudflare.com ""
 | Public status page | `http://localhost:3000/status` |
 | Pis online | Admin Terminal in the dashboard — both should show ONLINE |
 | Vehicle counts | Counts are DISTINCT vehicles, not detection rows: each row carries the AI tracker's `vehicle_id` (`server/node-service/src/database/vehicles.ts`). A parked car (median speed under 3 km/h, never above 8) gets one `stationary=1` marker row and is then left out of counts, boxes, recordings and the signs. Restarting the AI service gives vehicles in view a new id, so expect at most one extra count per vehicle then |
-| Speed calibration | After saving one in the Cameras page Calibration Tool, restart that camera's sender on its Pi (`sudo systemctl restart roadsentinel-camera`): the sender reads `homography_points` only at startup |
+| Speed calibration | After saving one in the Cameras page Calibration Tool, restart the ingest on irm-pc (`schtasks /end /tn RoadSentinel-Ingest`, then `/run`): the senders read `homography_points` only at startup |
 
 ## Known blockers
 
