@@ -63,6 +63,7 @@ STATIONARY_MOVED_KMH = 8.0
 INCIDENT_DEDUP_WINDOW    = 30.0  # suppress repeat incident type within this window (s)
 FRAME_PUSH_INTERVAL      = 1.0 / 30  # push MJPEG frame to Node at up to 30 FPS
 PUSH_ACK_TIMEOUT         = 3.0       # max wait for Node's ack of one live frame
+SIO_DEAD_AFTER           = 5         # consecutive ack timeouts = dead socket, reconnect
 PUSH_IN_FLIGHT           = 2         # live frames awaiting ack at once (see frame_push_loop)
 AI_IN_FLIGHT             = 2         # AI requests at once (see ai_task); ai_connector limit is 2
 UPLOAD_ATTEMPTS          = 3         # recording upload tries before the segment is dropped
@@ -231,6 +232,8 @@ class NodeForwarder:
         self._last_frame     = 0.0
         self._inc_last: dict[str, float] = {}
         self._push_in_flight = 0
+        self._ack_timeouts   = 0
+        self._sio_resetting  = False
         # Per AI vehicle_id: when its first sighting was posted, the highest
         # speed it reached, and whether its stationary marker went out.
         self._posted: dict[str, float] = {}
@@ -325,6 +328,23 @@ class NodeForwarder:
             log.warning("[%s] Socket.IO connect failed (%s) — HTTP fallback active",
                         self._camera_id, exc)
 
+    async def _reset_socketio(self) -> None:
+        """Drop a wedged Socket.IO connection and dial a fresh one; frames go
+        over HTTP meanwhile (push_raw checks _sio_resetting)."""
+        self._sio_resetting = True
+        log.warning("[%s] %d live-frame acks timed out in a row — reconnecting Socket.IO",
+                    self._camera_id, self._ack_timeouts)
+        try:
+            try:
+                # disconnect() can itself block on the dead socket's writes.
+                await asyncio.wait_for(self._sio.disconnect(), timeout=5)
+            except Exception:
+                pass
+            await self.connect_socketio()
+        finally:
+            self._ack_timeouts = 0
+            self._sio_resetting = False
+
     async def disconnect_socketio(self) -> None:
         try:
             if self._sio.connected:
@@ -334,7 +354,7 @@ class NodeForwarder:
 
     async def _push_raw(self, jpeg_bytes: bytes) -> None:
         """Push frame via Socket.IO (zero RTT) or HTTP PUT fallback."""
-        if self._sio.connected:
+        if self._sio.connected and not self._sio_resetting:
             # call(), not emit(): wait for Node's ack before the next frame.
             # emit() returns as soon as the bytes are buffered, so on a slow
             # uplink (4G measured at 64-95 KB/s on 2026-10-27, i.e. ~3-4
@@ -347,9 +367,19 @@ class NodeForwarder:
                     "camera_id": self._camera_id,
                     "data":      jpeg_bytes,
                 }, timeout=PUSH_ACK_TIMEOUT)
+                self._ack_timeouts = 0
                 return
             except sio_lib.exceptions.TimeoutError:
-                return  # link stalled — drop this frame, the next is newer
+                # One timeout is a stalled link: drop the frame, the next is
+                # newer. A run of them is a DEAD connection the client still
+                # calls connected: seen on Pi 4 over a relayed Tailscale path
+                # 2026-11-28, TCP at retransmit backoff 9 with 317 bytes ever
+                # acked, live view black for minutes while new HTTP
+                # connections to the same host worked. Rebuild it.
+                self._ack_timeouts += 1
+                if self._ack_timeouts >= SIO_DEAD_AFTER and not self._sio_resetting:
+                    asyncio.create_task(self._reset_socketio())
+                return
             except Exception:
                 pass  # fall through to HTTP
 
