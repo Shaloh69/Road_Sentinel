@@ -221,5 +221,14 @@ A higher mAP with the guardrail still boxed is a **failed** run.
   training or post-training sections has been executed.
 * The `bicycle` class has zero instances. Either source data for it or drop it
   to 4 classes — a declared class with no examples can only emit noise.
-* Server-side, one static object still logs ~8×/sec. Even a perfect model wants
-  per-track deduplication before rows reach `detections`.
+* Server-side mitigation, not a cure (2026-11-29): the tracker now only
+  CONFIRMS a track — and only confirmed tracks are counted, boxed or posted —
+  once it has a measured speed and its centre has travelled a quarter of its
+  box's short side, at least 12 px (`TrafficDetector.CONFIRM_FRAMES`). Boxes
+  down to 0.30 may extend a track but never start one (`TRACK_CONF`), because
+  real cars at night hover around 0.5 and were tracked one frame at a time.
+  Replayed on four 5-minute night recordings from 2026-11-28, the barrier, a
+  pole, tyres, gates, a house and the camera's own on-screen clock no longer
+  count. Still wrong: pedestrians are boxed as vehicles and some do confirm,
+  and a vehicle the model sees in only 1-2 frames is not counted (no speed is
+  possible). Both need retraining; these negatives remain the real fix.

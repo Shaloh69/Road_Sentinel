@@ -257,11 +257,12 @@ class NodeForwarder:
         incidents  = result.get("incidents",  [])
         now        = time.monotonic()
 
-        # Stationary (parked) vehicles are not traffic: no row, no box, no
-        # sign. Node counts DISTINCT vehicle_ids, so each moving vehicle's
-        # first sighting is posted at once, outside the 1/s throttle — with
+        # Only confirmed, moving vehicles are traffic (see is_traffic): no
+        # row, no box, no sign for a parked car or a phantom. Node counts
+        # DISTINCT vehicle_ids, so each vehicle is posted the moment it is
+        # confirmed — by then it has a speed — outside the 1/s throttle: with
         # two cars in view, the throttle alone would never post the second.
-        moving = [d for d in detections if not d.get("stationary")]
+        moving = [d for d in detections if is_traffic(d)]
         just_posted: set = set()
         for d in moving:
             vid = d.get("vehicle_id")
@@ -273,13 +274,14 @@ class NodeForwarder:
                 self._posted[vid] = now
                 just_posted.add(vid)
                 await self._post_detection(d)
-        # A vehicle's first frame has no speed yet, so a parked car was posted
-        # above before the AI knew it was parked. One marker row with
-        # stationary=1 tells Node to drop that vehicle from counts and signs.
-        # Not for a car that drove in and then stopped: it did pass by.
+        # A vehicle confirmed while creeping (median speed between the AI's
+        # stationary and moving thresholds) can then be found parked. One
+        # marker row with stationary=1 tells Node to drop it from counts and
+        # signs. Not for a car that drove in and then stopped: it did pass by.
         for d in detections:
             vid = d.get("vehicle_id")
-            if (d.get("stationary") and vid and vid not in self._marked
+            if (d.get("stationary") and vid and vid in self._posted
+                    and vid not in self._marked
                     and self._top_speed.get(vid, 0.0) < STATIONARY_MOVED_KMH):
                 self._marked[vid] = now
                 await self._post_detection(d)
@@ -491,11 +493,20 @@ def draw_boxes(frame, boxes):
     return out
 
 
+def is_traffic(d: dict) -> bool:
+    """A confirmed, moving vehicle: the only kind that is counted, drawn or
+    posted. The AI confirms a track once it has a speed and has really
+    travelled (TrafficDetector.CONFIRM_FRAMES); a phantom box on roadside
+    furniture never does, and a parked car is flagged stationary. An AI
+    service too old to send 'confirmed' is trusted as before."""
+    return d.get("confirmed", True) and not d.get("stationary")
+
+
 def boxes_of(result: dict) -> list:
-    """Drawable boxes from an AI result; parked vehicles are left out."""
+    """Drawable boxes from an AI result: traffic only (see is_traffic)."""
     return [
         (d.get("bbox") or {}, d.get("class", "vehicle"), d.get("confidence", 0), d.get("speed"))
-        for d in result.get("detections") or [] if not d.get("stationary")
+        for d in result.get("detections") or [] if is_traffic(d)
     ]
 
 
@@ -1537,12 +1548,13 @@ async def run(
                             last_boxes, last_boxes_at = boxes_of(result), time.monotonic()
                             playout.add(pts, await asyncio.get_event_loop().run_in_executor(
                                 None, live_frame, frame, last_boxes))
-                        # Parked vehicles are ignored everywhere but the
-                        # forwarder (which posts their one stationary marker):
-                        # no burned-in box, no "vehicle active" sampling.
+                        # Parked vehicles and unconfirmed boxes are ignored
+                        # everywhere but the forwarder (which posts the
+                        # stationary marker): no burned-in box, no "vehicle
+                        # active" sampling.
                         seen = dict(result, detections=[
                             d for d in result.get("detections") or []
-                            if not d.get("stationary")])
+                            if is_traffic(d)])
                         sampler.note_result(seen)
                         if recorder:
                             recorder.note_result(seen)

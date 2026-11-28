@@ -43,6 +43,45 @@ class TrafficDetector:
     # never by the nearest-centre fallback.
     STATIONARY_TTL = 30.0
 
+    # ── Confirmed vehicles (2026-11-29) ───────────────────────────────────────
+    # The model boxes fixed roadside objects (the concrete barrier on the
+    # bottom-left shoulder as "truck 0.63" / "motorcycle 0.55", see
+    # docs/TRAINING.md), and every box was counted and drawn from its FIRST
+    # frame, before anything about it was known. Night of 2026-11-28: 70% of
+    # counted "vehicles" were a single row with no speed, many at the same few
+    # pixels. A track is CONFIRMED, and only then counted, drawn and posted,
+    # once it has been seen in CONFIRM_FRAMES frames, has a measured speed
+    # (when the camera is calibrated at all), and its centre has travelled
+    # CONFIRM_TRAVEL of its box's short side from where it was first seen. A
+    # phantom drifts in place (5-6 px on ~100 px boxes, measured); a passing
+    # vehicle crosses its own size within a second. Once confirmed, a track
+    # stays confirmed.
+    CONFIRM_FRAMES = 3
+    CONFIRM_TRAVEL = 0.25
+    # ...and never less than this many pixels: a quarter of a SMALL box is a
+    # few px, inside jitter (CAM-A's recurring 26x17 phantom moved 4.5 px
+    # between frames; the barrier drifted 5-6 px). A tyre on the road
+    # confirmed without this floor.
+    CONFIRM_MIN_PX = 12
+    # ...within this long of first being seen, and never after the track was
+    # once flagged stationary. Replayed, real vehicles confirmed 0.3-2.2 s in.
+    # A long-parked car or phantom can still "travel" when a passing vehicle's
+    # box is matched into its track: four such tracks (alive 33-144 s)
+    # confirmed with readings of 107-110 km/h, and would have been counted.
+    CONFIRM_WITHIN = 4.0
+    # Speed alone does NOT confirm: tried (median >= 15 km/h), it confirmed a
+    # house — box jitter on a large box briefly read past 15 km/h.
+
+    # Why so many real vehicles were single sightings with no speed: the
+    # model scores a real car at night around the threshold (median 0.36 on
+    # the night clip, docs/TRAINING.md), so it crossed 0.5 in one frame,
+    # dropped below, crossed again — every crossing a new one-frame track.
+    # Clear, sharp cars in the 2026-11-28 recordings were tracked for exactly
+    # one frame. As in ByteTrack, boxes down to TRACK_CONF are detected too,
+    # but they may only EXTEND a track a confident box started; alone they
+    # are discarded, so they can never add a vehicle or a phantom.
+    TRACK_CONF = 0.30
+
     # ── Speed-estimation guards ───────────────────────────────────────────────
     # Raised from 0.25. A loose IoU lets a NEW vehicle appearing near where an
     # old one was inherit that track, and the "distance moved" then measured is
@@ -262,6 +301,7 @@ class TrafficDetector:
     # width between analysed frames, so consecutive boxes barely overlap, every
     # frame started a new track, and no speed was ever measured (2026-11-17).
     MATCH_DIST_FACTOR = 1.5   # max centre jump, in multiples of the larger box side
+    CLASS_FREE_DT     = 0.5   # s: below this gap, a class change may still match
 
     def _match_track(self, det: dict, tracks: dict, matched: set,
                      now: Optional[float] = None):
@@ -282,7 +322,15 @@ class TrafficDetector:
         cx, cy = b['x'] + b['width'] / 2, b['y'] + b['height'] / 2
         best_d = None
         for tid, track in tracks.items():
-            if tid in matched or track.get('class') != det.get('class'):
+            if tid in matched:
+                continue
+            # Same class required across a real gap, where two vehicles could
+            # be confused. Not between near-consecutive frames: at night the
+            # model flips one vehicle between car/truck/motorcycle frame to
+            # frame, and each flip started a NEW track — one car became 3-4
+            # short tracks, too short for a speed (night recordings, 2026-11-28).
+            if (track.get('class') != det.get('class')
+                    and (now is None or now - track['time'] > self.CLASS_FREE_DT)):
                 continue
             if now is not None and now - track['time'] > self.TRACK_TTL:
                 continue  # a stationary track kept past the normal TTL
@@ -321,27 +369,56 @@ class TrafficDetector:
                                           else self.TRACK_TTL)]:
             del tracks[tid]
 
-    def _note_motion(self, track: dict, det: dict) -> None:
-        """Attach the vehicle id and the stationary flag to det."""
+    def _note_motion(self, track: dict, det: dict, can_speed: bool) -> None:
+        """Attach the vehicle id, speed, stationary and confirmed flags to det."""
         window = track.get('speeds') or []
         if len(window) >= self.MIN_SPEED_SAMPLES:
             med = statistics.median(window)
             if med < self.STATIONARY_KMH:
                 track['stationary'] = True
+                track['was_stationary'] = True   # see CONFIRM_WITHIN
             elif med >= self.MOVING_KMH:
                 track['stationary'] = False
+            # Speed belongs to the vehicle, not the frame: a frame whose own
+            # pair was rejected (dt out of band, box jump) still carries the
+            # track's speed instead of none.
+            det.setdefault('speed', round(med, 1))
+        if not track.get('confirmed'):
+            track['confirmed'] = self._confirmable(track, det, can_speed)
         det['vehicle_id'] = track['vid']
         det['stationary'] = bool(track.get('stationary'))
+        det['confirmed'] = bool(track['confirmed'])
+
+    def _confirmable(self, track: dict, det: dict, can_speed: bool) -> bool:
+        """See CONFIRM_FRAMES: seen enough, has a speed, and really travelled."""
+        if track.get('seen', 1) < self.CONFIRM_FRAMES or track.get('was_stationary'):
+            return False
+        if track['time'] - track.get('born', track['time']) > self.CONFIRM_WITHIN:
+            return False
+        if can_speed and len(track.get('speeds') or []) < self.MIN_SPEED_SAMPLES:
+            return False
+        fx, fy, first_side = track['first_c']
+        cx, cy = self._bbox_center(det['bbox'])
+        # The box's SHORT side, first sighting or now, whichever is smaller:
+        # a car approaching from far away (small box whose centre moves slowly
+        # while it grows) is not held back by its later, bigger size.
+        side = max(min(first_side, det['bbox']['width'], det['bbox']['height']), 1)
+        return math.hypot(cx - fx, cy - fy) >= max(self.CONFIRM_TRAVEL * side,
+                                                    self.CONFIRM_MIN_PX)
 
     def _new_track(self, camera_id: str, tracks: dict, det: dict, now: float) -> None:
         n = self._next_id.get(camera_id, 0)
         self._next_id[camera_id] = n + 1
-        tracks[str(n)] = {'bbox': det['bbox'], 'time': now, 'class': det['class'],
-                          'vid': f"{camera_id}-{self._epoch}-{n}"}
-        self._remember(tracks[str(n)], now, det['bbox'])
+        b = det['bbox']
+        cx, cy = self._bbox_center(b)
+        tracks[str(n)] = {'bbox': b, 'time': now, 'class': det['class'],
+                          'vid': f"{camera_id}-{self._epoch}-{n}",
+                          'seen': 1, 'born': now, 'first_c': (cx, cy, min(b['width'], b['height']))}
+        self._remember(tracks[str(n)], now, b)
         self._note_direction(tracks[str(n)], det)  # records first full sighting
         det['vehicle_id'] = tracks[str(n)]['vid']
         det['stationary'] = False
+        det['confirmed'] = False
         det['new_vehicle'] = True
 
     def _update_tracks(self, camera_id: str, detections: list, ppm: float,
@@ -364,7 +441,7 @@ class TrafficDetector:
                 # Older than what this track already holds (two frames were in
                 # flight and arrived out of order): skip, keep the newer state.
                 matched.add(best_id)
-                self._note_motion(tracks[best_id], det)
+                self._note_motion(tracks[best_id], det, ppm > 0)
                 continue
             if best_id:
                 track = tracks[best_id]
@@ -377,11 +454,14 @@ class TrafficDetector:
                         det['speed'] = smoothed
                         det['speed_stable'] = self._speed_stable(track)
                 self._note_direction(track, det)
-                self._note_motion(track, det)
+                track['seen'] = track.get('seen', 1) + 1
+                self._note_motion(track, det, ppm > 0)
                 track['bbox'] = det['bbox']
                 track['time'] = now
                 self._remember(track, now, det['bbox'])
                 matched.add(best_id)
+            elif det.get('_low'):
+                det['_drop'] = True   # see TRACK_CONF: may only extend a track
             else:
                 self._new_track(camera_id, tracks, det, now)
 
@@ -409,6 +489,18 @@ class TrafficDetector:
         if cached and cached[0] == homography_points:
             return cached[1]
 
+        # A crossed outline (corners clicked out of order, like CAM-A-001's
+        # saved one on 2026-11-29) still solves, but maps the road inside out:
+        # one car read 19 km/h through it and 9 km/h through the same corners
+        # in order. Refuse it; detect() then falls back to pixels_per_meter.
+        # Cached as None so the warning is logged once, not every frame.
+        if not self._convex_quad(image_points):
+            logger.warning(f"[{camera_id}] calibration outline is crossed (corners out of "
+                           f"order) — ignoring it, using pixels_per_meter. Redo it on "
+                           f"the Cameras page.")
+            self._homography_cache[camera_id] = (homography_points, None)
+            return None
+
         try:
             src = np.array(image_points, dtype=np.float32)
             dst = np.array(real_points, dtype=np.float32)
@@ -420,6 +512,16 @@ class TrafficDetector:
         self._homography_cache[camera_id] = (homography_points, matrix)
         logger.info(f"[{camera_id}] Homography (re)computed from calibration points")
         return matrix
+
+    @staticmethod
+    def _convex_quad(points) -> bool:
+        """True if the 4 points, in order, outline a convex quadrilateral:
+        every turn has the same sign. Same rule as the Calibration Tool."""
+        turns = []
+        for i in range(4):
+            (ax, ay), (bx, by), (cx, cy) = points[i], points[(i + 1) % 4], points[(i + 2) % 4]
+            turns.append((bx - ax) * (cy - by) - (by - ay) * (cx - bx))
+        return all(t > 0 for t in turns) or all(t < 0 for t in turns)
 
     @staticmethod
     def _bbox_center(bbox: dict) -> tuple:
@@ -461,7 +563,7 @@ class TrafficDetector:
                 # Older than what this track already holds (two frames were in
                 # flight and arrived out of order): skip, keep the newer state.
                 matched.add(best_id)
-                self._note_motion(tracks[best_id], det)
+                self._note_motion(tracks[best_id], det, True)
                 continue
             if best_id:
                 track = tracks[best_id]
@@ -476,11 +578,14 @@ class TrafficDetector:
                         det['speed_stable'] = self._speed_stable(track)
                         det['speed_source'] = 'homography'
                 self._note_direction(track, det)
-                self._note_motion(track, det)
+                track['seen'] = track.get('seen', 1) + 1
+                self._note_motion(track, det, True)
                 track['bbox'] = det['bbox']
                 track['time'] = now
                 self._remember(track, now, det['bbox'])
                 matched.add(best_id)
+            elif det.get('_low'):
+                det['_drop'] = True   # see TRACK_CONF: may only extend a track
             else:
                 self._new_track(camera_id, tracks, det, now)
 
@@ -513,7 +618,7 @@ class TrafficDetector:
                 # Custom model: detect all classes (model is trained for vehicles)
                 results = self.model.predict(
                     source=image,
-                    conf=conf_threshold,
+                    conf=min(conf_threshold, self.TRACK_CONF),
                     iou=0.45,
                     # One box per vehicle: NMS across classes, not within each.
                     # Per-class NMS kept a "car" AND a "truck" box on the same
@@ -525,7 +630,7 @@ class TrafficDetector:
                 # COCO model: filter to vehicle classes only
                 results = self.model.predict(
                     source=image,
-                    conf=conf_threshold,
+                    conf=min(conf_threshold, self.TRACK_CONF),
                     iou=0.45,
                     classes=list(self.COCO_VEHICLE_CLASSES.keys()),
                     agnostic_nms=True,
@@ -566,12 +671,15 @@ class TrafficDetector:
                         }
                     }
 
+                    detection['_low'] = conf < conf_threshold
                     detections.append(detection)
 
             logger.debug(f"Detected {len(detections)} vehicles")
 
             # Speed estimation via per-camera IoU tracker — homography (if
             # calibrated) takes priority over the simpler pixels_per_meter estimate.
+            # Confident boxes claim tracks first (the matcher is greedy).
+            detections.sort(key=lambda d: d['confidence'], reverse=True)
             if detections:
                 # Flag boxes cut off by the frame edge; _note_direction ignores
                 # them (see EDGE_MARGIN). Internal only, removed before return.
@@ -600,6 +708,10 @@ class TrafficDetector:
                     d.pop('_edge', None)
                     d.pop('_fh', None)
 
+            # Unmatched low-confidence boxes (TRACK_CONF) are not detections.
+            detections = [d for d in detections if not d.pop('_drop', False)]
+            for d in detections:
+                d.pop('_low', None)
             return detections
 
         except Exception as e:
