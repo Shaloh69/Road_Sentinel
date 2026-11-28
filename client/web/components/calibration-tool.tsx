@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Modal,
   ModalContent,
@@ -54,6 +54,30 @@ export function CalibrationTool({
   // no frames, which used to leave a plain black box with no explanation.
   const [feed, setFeed] = useState<"loading" | "ok" | "error">("loading");
   const imgRef = useRef<HTMLImageElement>(null);
+
+  // Each time the tool opens, start from the camera's SAVED calibration: its
+  // 4 points and the width/length they were saved with. It used to open on
+  // empty points and the 3.5 x 10 defaults even for a calibrated camera, so a
+  // saved calibration could not be seen or checked, and the state also leaked
+  // from one camera to the next (one component instance serves them all).
+  useEffect(() => {
+    if (!isOpen) return;
+    setMessage(null);
+    const ip = existing?.image_points;
+    const rp = existing?.real_points;
+
+    if (ip?.length === 4 && rp?.length === 4) {
+      setPoints(ip.map(([x, y]) => ({ x, y })));
+      setWidth(String(rp[1][0]));
+      setLength(String(rp[2][1]));
+    } else {
+      setPoints([]);
+      setWidth("3.5");
+      setLength("10");
+    }
+    // Keyed on the CONTENT of `existing`: the page re-fetches cameras every
+    // 10 s with new objects, which must not wipe points mid-placement.
+  }, [isOpen, cameraId, JSON.stringify(existing)]);
 
   const streamUrl = `${API}/api/cameras/${cameraId}/stream`;
 
@@ -156,10 +180,10 @@ export function CalibrationTool({
             measured section works well. Enter the rectangle&apos;s real width
             and length in meters, then save.
           </p>
-          {existing && points.length === 0 && (
+          {existing && (
             <p className="text-xs text-success">
-              This camera is already calibrated. Clicking 4 new points will
-              replace the existing calibration.
+              Showing this camera&apos;s saved calibration. To redo it, click
+              Start over, place 4 new points and save.
             </p>
           )}
           {/* Click-to-place-point on a live image has no meaningful keyboard

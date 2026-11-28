@@ -369,7 +369,11 @@ export default function CamerasPage() {
         <CalibrationTool
           cameraId={selected.id}
           cameraName={selected.name}
-          existing={selected.homography_points}
+          // From the polled list, not `selected`: that copy is never
+          // refreshed, so a just-saved calibration would not show.
+          existing={
+            cameras.find((c) => c.id === selected.id)?.homography_points ?? null
+          }
           isOpen={calibrationOpen}
           onClose={() => setCalibrationOpen(false)}
           onSaved={() => {
