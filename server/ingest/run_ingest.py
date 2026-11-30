@@ -53,9 +53,10 @@ def command(cam_id: str, url: str) -> list:
         # Only labels recordings (the recorder paces by wall clock, so a wrong
         # value cannot speed clips up). The ANALYSED rate is whatever the
         # camera's substream sends: set it with raspi_scripts/camera/
-        # set_camera_fps.py (15 by default on these cameras; 25 requested
-        # 2026-11-29).
-        "--fps", "25",
+        # set_camera_fps.py. 15 is these cameras' substream MAXIMUM (ONVIF
+        # FrameRateRange 1-15, measured 2026-11-30), so 25 only padded the
+        # recordings with duplicate frames.
+        "--fps", "15",
         "--live-width", "0",      # full 640x480: no uplink to save any more
         "--quality", "70",
         "--ai-in-flight", "3",
