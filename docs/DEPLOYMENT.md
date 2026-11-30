@@ -226,6 +226,11 @@ camera --H.264 (640x480, 15 fps, ~38 KB/s)--> Pi camera_relay.py :8554
   smallest resolution is 1280x720 (currently H.265 at 2.5 Mbps), far more
   than the hotspot uplinks carry today (~0.3 Mbps per camera for the substream).
   The ingest's `--fps` only labels recordings, which are paced by wall clock.
+- **Recording rollover** (every 5 min) closes the finished file in a
+  background thread. Until 2026-11-30 it closed it inside the frame loop,
+  which froze that camera's live view and detection for 17-26 s at every
+  rollover on irm-pc. A gap of that size between two `live:` log lines right
+  before `Recording segment started` means that regression is back.
 - **Calibration changes** take effect when that camera's sender restarts:
   `schtasks /end /tn RoadSentinel-Ingest` then `/run` restarts both.
 

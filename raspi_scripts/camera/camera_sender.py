@@ -735,9 +735,11 @@ class Recorder:
 
     async def close(self) -> None:
         if self._writer is not None:
-            await self._finish_segment()
+            # Shutting down: close the file NOW, or the background task may
+            # never run and the segment is left without its index.
+            await self._finish_segment(release_now=True)
 
-    async def _finish_segment(self) -> None:
+    async def _finish_segment(self, release_now: bool = False) -> None:
         writer, path, start_time = self._writer, self._path, self._start_time
         vehicle_count, incident_count = self._vehicle_count, self._incident_count
         w, h = self._frame_size or (0, 0)
@@ -752,20 +754,31 @@ class Recorder:
 
         if writer is None or path is None or start_time is None:
             return
-        writer.release()
+        if release_now:
+            writer.release()
+            writer = None
         end_time = datetime.now(timezone.utc)
         duration = (end_time - start_time).total_seconds()
 
-        # Upload + register happen as a background task — never blocks the caller
-        # (rotation is checked once per captured frame in the main loop).
+        # Closing the file, upload and register all happen in a background
+        # task — never in the caller, which is the frame loop. release() was
+        # called here directly and blocked that loop for 17-26 s at every
+        # rollover on irm-pc (2026-11-30: Camera A 12:26:58-12:27:15, Camera B
+        # 11:41:36-11:41:55), freezing the live view and detection for both
+        # the stream and the signs every 5 minutes.
         asyncio.create_task(self._upload_and_register(
-            path, start_time, end_time, duration, w, h, vehicle_count, incident_count
+            path, start_time, end_time, duration, w, h, vehicle_count, incident_count,
+            writer=writer,
         ))
 
     async def _upload_and_register(
         self, path: Path, start_time: datetime, end_time: datetime,
         duration: float, w: int, h: int, vehicle_count: int, incident_count: int,
+        writer: Optional[cv2.VideoWriter] = None,
     ) -> None:
+        if writer is not None:
+            # Off the event loop: finishing the file can take many seconds.
+            await asyncio.to_thread(writer.release)
         recording_id = str(uuid.uuid4())
         try:
             file_size_mb = path.stat().st_size / (1024 * 1024)
