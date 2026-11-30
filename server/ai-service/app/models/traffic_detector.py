@@ -109,6 +109,19 @@ class TrafficDetector:
     # older than this, so behaviour there is unchanged.
     SPEED_BASELINE = 0.30
 
+    # No speed samples from a box actually cut off by the frame border (the
+    # `_cut` flag: within EDGE_MARGIN px of ANY side), on either end of the
+    # pair. While a vehicle leaves the frame its box shrinks from one side and
+    # the box centre slides with that edge, which reads as extra motion: live
+    # on 2026-11-30, boxes at Camera A's bottom-left read ~50 km/h for vehicles
+    # measured at ~10 km/h further up. The track keeps the speed it was
+    # measured at while fully in view.
+    # NOT the wider `_edge` band (bottom 8%, for direction): a big vehicle close
+    # to the camera sits in that band almost all the time, so using it left
+    # such vehicles with no speed, hence never confirmed, hence never boxed
+    # (replay of Camera A, 2026-11-30).
+    SPEED_SKIP_EDGE = True
+
     # Nothing on this road travels faster than this. A sample above it is
     # evidence the estimate is wrong, not evidence of a very fast vehicle.
     MAX_PLAUSIBLE_KMH = 120.0
@@ -345,9 +358,12 @@ class TrafficDetector:
                 best_d, best_id = d, tid
         return best_id
 
-    def _speed_ref(self, track: dict, now: float):
+    def _speed_ref(self, track: dict, now: float, det: dict):
         """(time, bbox) to measure speed against: the newest history entry at
-        least SPEED_BASELINE old, else the oldest one; None if no history."""
+        least SPEED_BASELINE old, else the oldest one; None if there is none,
+        or if `det` is cut off by the frame edge (SPEED_SKIP_EDGE)."""
+        if self.SPEED_SKIP_EDGE and det.get('_cut'):
+            return None
         hist = track.get('hist')
         if not hist:
             return None
@@ -359,9 +375,12 @@ class TrafficDetector:
                 break
         return ref
 
-    @staticmethod
-    def _remember(track: dict, now: float, bbox: dict) -> None:
-        track.setdefault('hist', deque(maxlen=48)).append((now, bbox))
+    def _remember(self, track: dict, now: float, det: dict) -> None:
+        """History is only a speed reference, so edge-cut boxes stay out of it
+        (SPEED_SKIP_EDGE)."""
+        if self.SPEED_SKIP_EDGE and det.get('_cut'):
+            return
+        track.setdefault('hist', deque(maxlen=48)).append((now, det['bbox']))
 
     def _prune(self, tracks: dict, now: float) -> None:
         for tid in [tid for tid, t in tracks.items()
@@ -414,7 +433,7 @@ class TrafficDetector:
         tracks[str(n)] = {'bbox': b, 'time': now, 'class': det['class'],
                           'vid': f"{camera_id}-{self._epoch}-{n}",
                           'seen': 1, 'born': now, 'first_c': (cx, cy, min(b['width'], b['height']))}
-        self._remember(tracks[str(n)], now, b)
+        self._remember(tracks[str(n)], now, det)
         self._note_direction(tracks[str(n)], det)  # records first full sighting
         det['vehicle_id'] = tracks[str(n)]['vid']
         det['stationary'] = False
@@ -445,9 +464,10 @@ class TrafficDetector:
                 continue
             if best_id:
                 track = tracks[best_id]
-                ref_t, ref_b = self._speed_ref(track, now) or (track['time'], track['bbox'])
+                ref = self._speed_ref(track, now, det)
+                ref_t, ref_b = ref or (now, det['bbox'])
                 dt    = now - ref_t
-                if self._plausible_pair(ref_b, det['bbox'], dt):
+                if ref and self._plausible_pair(ref_b, det['bbox'], dt):
                     smoothed = self._smoothed_speed(
                         track, self._center_speed(ref_b, det['bbox'], dt, ppm))
                     if smoothed is not None:
@@ -458,7 +478,7 @@ class TrafficDetector:
                 self._note_motion(track, det, ppm > 0)
                 track['bbox'] = det['bbox']
                 track['time'] = now
-                self._remember(track, now, det['bbox'])
+                self._remember(track, now, det)
                 matched.add(best_id)
             elif det.get('_low'):
                 det['_drop'] = True   # see TRACK_CONF: may only extend a track
@@ -534,12 +554,23 @@ class TrafficDetector:
         out = cv2.perspectiveTransform(pt, matrix)
         return float(out[0][0][0]), float(out[0][0][1])
 
+    @staticmethod
+    def _bbox_ground(bbox: dict) -> tuple:
+        """Bottom-centre: where the vehicle meets the road."""
+        return (bbox['x'] + bbox['width'] / 2, bbox['y'] + bbox['height'])
+
     def _homography_speed(self, matrix: np.ndarray, prev_bbox: dict,
                            curr_bbox: dict, dt: float) -> Optional[float]:
+        # The homography maps the ROAD plane, so it is applied to the point
+        # where the vehicle touches the road, not the box centre. A far
+        # vehicle's centre sits well above the road and projects far beyond
+        # the calibrated area, where a few pixels of jitter are metres: Camera A
+        # read 82-89 km/h at the far end after its outline was fixed
+        # (2026-11-30), while the same tracks end to end were 5-30 km/h.
         if dt <= 0:
             return None
-        prev_real = self._transform_point(matrix, self._bbox_center(prev_bbox))
-        curr_real = self._transform_point(matrix, self._bbox_center(curr_bbox))
+        prev_real = self._transform_point(matrix, self._bbox_ground(prev_bbox))
+        curr_real = self._transform_point(matrix, self._bbox_ground(curr_bbox))
         distance_m = math.sqrt(
             (curr_real[0] - prev_real[0]) ** 2 + (curr_real[1] - prev_real[1]) ** 2
         )
@@ -567,9 +598,10 @@ class TrafficDetector:
                 continue
             if best_id:
                 track = tracks[best_id]
-                ref_t, ref_b = self._speed_ref(track, now) or (track['time'], track['bbox'])
+                ref = self._speed_ref(track, now, det)
+                ref_t, ref_b = ref or (now, det['bbox'])
                 dt    = now - ref_t
-                if self._plausible_pair(ref_b, det['bbox'], dt):
+                if ref and self._plausible_pair(ref_b, det['bbox'], dt):
                     smoothed = self._smoothed_speed(
                         track,
                         self._homography_speed(matrix, ref_b, det['bbox'], dt))
@@ -582,7 +614,7 @@ class TrafficDetector:
                 self._note_motion(track, det, True)
                 track['bbox'] = det['bbox']
                 track['time'] = now
-                self._remember(track, now, det['bbox'])
+                self._remember(track, now, det)
                 matched.add(best_id)
             elif det.get('_low'):
                 det['_drop'] = True   # see TRACK_CONF: may only extend a track
@@ -691,6 +723,9 @@ class TrafficDetector:
                     d['_edge'] = (b['x'] <= m or b['y'] <= m or
                                   b['x'] + b['width'] >= fw - m or
                                   b['y'] + b['height'] >= fh * (1 - self.EDGE_MARGIN_BOTTOM))
+                    d['_cut'] = (b['x'] <= m or b['y'] <= m or      # SPEED_SKIP_EDGE
+                                 b['x'] + b['width'] >= fw - m or
+                                 b['y'] + b['height'] >= fh - m)
 
                 matrix = (
                     self._get_homography_matrix(camera_id, homography_points)
@@ -706,6 +741,7 @@ class TrafficDetector:
 
                 for d in detections:
                     d.pop('_edge', None)
+                    d.pop('_cut', None)
                     d.pop('_fh', None)
 
             # Unmatched low-confidence boxes (TRACK_CONF) are not detections.

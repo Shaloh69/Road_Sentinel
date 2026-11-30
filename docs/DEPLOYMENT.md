@@ -255,6 +255,17 @@ camera --H.264 (640x480, 15 fps, ~38 KB/s)--> Pi camera_relay.py :8554
 | Vehicle counts | Counts are DISTINCT vehicles, not detection rows: each row carries the AI tracker's `vehicle_id` (`server/node-service/src/database/vehicles.ts`). A vehicle is only counted, boxed and posted once the AI has CONFIRMED it: seen in 3 frames, a speed measured, and its centre moved a quarter of its box's short side and at least 12 px, all within its first 4 s and never once it has been parked (`TrafficDetector.CONFIRM_FRAMES`). That keeps phantom boxes on roadside objects (which drift in place) out, and means every counted vehicle has a speed. A vehicle seen in only 1-2 frames is not counted. A parked car is never confirmed; one that crept in and then parked gets a `stationary=1` marker row and is left out of counts and the signs. A crossed calibration outline is ignored by the AI (logged once) and speed falls back to pixels-per-metre until it is redone. Restarting the AI service gives vehicles in view a new id, so expect at most one extra count per vehicle then |
 | Speed calibration | After saving one in the Cameras page Calibration Tool, restart the ingest on irm-pc (`schtasks /end /tn RoadSentinel-Ingest`, then `/run`): the senders read `homography_points` only at startup |
 
+**Camera A calibration, corrected 2026-11-30 (user-approved).** Its saved
+outline was crossed: image points `[[253,193],[312,195],[146,298],[282,354]]`
+for real points `[[0,0],[3.57,0],[3.57,10.3],[0,10.3]]` — the two near corners
+clicked in swapped order. The AI rejects a crossed outline and fell back to
+`pixels_per_meter` 8.6, which overstated distance near the camera 5-10x
+(readings up to 119 km/h, 11 false speeding incidents in an hour, the sign stuck
+on SLOW DOWN). Saved instead: `[[253,193],[312,195],[282,354],[146,298]]`, same
+distances. Restore the old value only to undo this. Speed through a homography
+is measured at the box's bottom-centre (where the vehicle meets the road), not
+its centre.
+
 ## Known blockers
 
 - **The services do not come back after a reboot.** (Found 2026-10-20.) The scheduled tasks are registered with `LogonType: Interactive` — "run only when user is logged on". The `AtStartup` trigger fires at boot, *before* anyone has logged on, so it is skipped — and logging on afterwards does not re-fire it. `irm-pc` rebooted at 18:59 on 2026-10-18, someone logged on at 19:00, and every service (AI, Node, client, tunnels) still stayed down for two days; only MySQL (a real Windows service) came back. (An earlier version of this note blamed nobody logging on — the `query user` output disproved that.)
