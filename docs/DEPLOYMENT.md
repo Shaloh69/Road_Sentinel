@@ -48,13 +48,19 @@ cd Road_Sentinel
 **Place the trained model weights.** `*.pt` files are gitignored, so they don't come with the clone. Copy the trained vehicle model to:
 
 ```
-models\runs\vehicle\vehicle_yolo26n_20260203_032528\weights\best.pt
+models\runs\vehicle\vehicle_yolo26n_day_20261130\weights\best.pt
 ```
 
-Then point `server\ai-service\.env` at it:
+That is the model in use since 2026-11-30: the original February model
+fine-tuned on this road's night recordings, then its daytime ones
+(docs/TRAINING.md 2b, 2c). The February model
+(`vehicle_yolo26n_20260203_032528`) stays on irm-pc as the fallback; irm-pc's
+previous `.env` is saved as `.env.bak-20261130`.
+
+Then point `server\ai-service\.env` at it (an absolute path works too):
 
 ```env
-TRAFFIC_MODEL_PATH=../../models/runs/vehicle/vehicle_yolo26n_20260203_032528/weights/best.pt
+TRAFFIC_MODEL_PATH=../../models/runs/vehicle/vehicle_yolo26n_day_20261130/weights/best.pt
 DEVICE=cuda          # or cpu if this machine has no NVIDIA GPU
 ```
 
