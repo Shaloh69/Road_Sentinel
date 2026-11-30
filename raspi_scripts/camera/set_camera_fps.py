@@ -12,7 +12,10 @@ Run it on the Pi (the only host on the camera's LAN), with the same RTSP URL
 the relay/sender uses. Read-only unless --set is given:
 
     python3 set_camera_fps.py --rtsp 'rtsp://admin:PW@192.168.8.103:554/...'
-    python3 set_camera_fps.py --rtsp '...' --set 25
+    python3 set_camera_fps.py --rtsp '...' --set 12
+
+Measured 2026-11-30: these cameras' substream allows 1-15 fps (it ships at 15);
+only the main stream (1280x720 and up) reaches 25.
 
 It makes ONE authenticated attempt per request and stops on any auth error:
 Dahua locks the account after repeated bad logins (see docs).
