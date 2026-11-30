@@ -43,6 +43,10 @@ interface LogEntry {
 
 const streamUrl = (cameraId: string) => `${API}/api/cameras/${cameraId}/stream`;
 
+// Log entry keys. Not Date.now(): at 15 fps two detections from one camera
+// often arrive in the same millisecond, giving React duplicate keys.
+let logSeq = 0;
+
 function nowLabel() {
   return new Date().toLocaleTimeString([], {
     hour: "2-digit",
@@ -108,7 +112,7 @@ export default function MonitorPage() {
 
       // Prepend to detection log (max 50 entries)
       const entry: LogEntry = {
-        key: `${det.camera_id}-${Date.now()}`,
+        key: `${det.camera_id}-${++logSeq}`,
         camera_id: det.camera_id,
         camera_name: cam ? `${cam.name} — ${cam.location}` : det.camera_id,
         vehicle_type: det.vehicle_type,
