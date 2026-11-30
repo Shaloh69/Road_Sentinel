@@ -231,6 +231,12 @@ camera --H.264 (640x480, 15 fps, ~38 KB/s)--> Pi camera_relay.py :8554
   which froze that camera's live view and detection for 17-26 s at every
   rollover on irm-pc. A gap of that size between two `live:` log lines right
   before `Recording segment started` means that regression is back.
+  The finished file is then MOVED into the AI's `MEDIA_DIR` (`run_ingest.py`
+  sets `RS_MEDIA_DIR` for the senders), not POSTed to `/api/storage/upload`:
+  that endpoint reads the whole ~140 MB body and writes it on the AI's only
+  event loop, and with both cameras rolling over together every detection
+  stalled for ~2 min after each rollover. The Pis, which have no
+  `RS_MEDIA_DIR`, still upload over HTTP.
 - **Calibration changes** take effect when that camera's sender restarts:
   `schtasks /end /tn RoadSentinel-Ingest` then `/run` restarts both.
 

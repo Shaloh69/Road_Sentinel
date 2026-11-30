@@ -19,6 +19,7 @@ logins), one per line:
     CAM-B-002=rtsp://USER:PASS@<pi5-tailscale-ip>:8554/cam/realmonitor?channel=1&subtype=1
 """
 
+import os
 import subprocess
 import sys
 import time
@@ -30,6 +31,18 @@ SENDER = REPO / "raspi_scripts" / "camera" / "camera_sender.py"
 LOG_DIR = HERE / "logs"
 STAGING = Path(r"E:\RoadSentinel\ingest-staging")
 RESTART_WAIT = 5.0
+
+
+def media_dir() -> str:
+    """The AI service's MEDIA_DIR. The senders move finished recordings
+    straight into it (RS_MEDIA_DIR, see camera_sender Recorder) rather than
+    POSTing ~140 MB files to the AI, which stalled detection."""
+    env = REPO / "server" / "ai-service" / ".env"
+    if env.exists():
+        for line in env.read_text(encoding="utf-8").splitlines():
+            if line.strip().startswith("MEDIA_DIR="):
+                return line.split("=", 1)[1].strip().strip('"')
+    return r"E:\RoadSentinel\media"
 
 
 def load_cameras() -> dict:
@@ -80,7 +93,8 @@ def main() -> None:
                 log = open(LOG_DIR / f"{cam_id}.log", "ab")
                 procs[cam_id] = subprocess.Popen(
                     command(cam_id, url), stdout=log, stderr=subprocess.STDOUT,
-                    cwd=str(SENDER.parent))
+                    cwd=str(SENDER.parent),
+                    env={**os.environ, "RS_MEDIA_DIR": media_dir()})
                 print(f"ingest: started {cam_id} (pid {procs[cam_id].pid})", flush=True)
         time.sleep(2)
 

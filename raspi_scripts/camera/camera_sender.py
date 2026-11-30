@@ -21,6 +21,7 @@ import heapq
 import json
 import logging
 import os
+import shutil
 import signal
 import socket
 import threading
@@ -790,15 +791,31 @@ class Recorder:
         # on its single attempt with HTTP 400 and was gone. The server's reply
         # is logged too: the status alone could not say why.
         video_url = None
+        rel = f"recordings/{self._camera_id}/{recording_id}.mp4"
+        # On the server itself (the irm-pc ingest sets RS_MEDIA_DIR to the AI's
+        # MEDIA_DIR) the segment is MOVED into place instead of POSTed. The AI's
+        # upload endpoint reads the whole ~140 MB body and writes it on its
+        # single event loop; with both cameras rolling over together that
+        # stalled every detection for ~2 min after each rollover
+        # (2026-11-30, 12:34:53-12:36:43 and 12:40:04-12:41:55).
+        media_dir = os.getenv("RS_MEDIA_DIR")
+        if media_dir:
+            try:
+                dest = Path(media_dir) / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                await asyncio.to_thread(shutil.move, str(path), str(dest))
+                video_url = f"/media/{rel}"   # what the AI's upload would return
+            except Exception as exc:
+                log.warning("[%s] Recording move to %s failed: %s",
+                            self._camera_id, media_dir, exc)
         for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+            if media_dir:
+                break
             try:
                 with open(path, "rb") as f:
                     data = aiohttp.FormData()
                     data.add_field("file", f, filename=path.name, content_type="video/mp4")
-                    data.add_field(
-                        "path",
-                        f"recordings/{self._camera_id}/{recording_id}.mp4",
-                    )
+                    data.add_field("path", rel)
                     async with self._ai_session.post(
                         f"{self._ai_url}/api/storage/upload",
                         data=data,
