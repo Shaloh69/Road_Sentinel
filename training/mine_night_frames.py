@@ -358,7 +358,7 @@ def build(a):
                 b = d["bbox"]
                 lines.append(f"{CLASSES.index(cls)} {(b['x'] + b['width'] / 2) / w:.6f} "
                              f"{(b['y'] + b['height'] / 2) / h:.6f} {b['width'] / w:.6f} {b['height'] / h:.6f}")
-        stem = "busay_night_" + Path(fr["file"]).stem
+        stem = a.prefix + Path(fr["file"]).stem
         (ds / split / "images").mkdir(parents=True, exist_ok=True)
         (ds / split / "labels").mkdir(parents=True, exist_ok=True)
         cv2.imwrite(str(ds / split / "images" / (stem + ".jpg")), img, [cv2.IMWRITE_JPEG_QUALITY, 95])
@@ -380,6 +380,8 @@ def main():
     b.add_argument("--out", required=True)
     b.add_argument("--dataset", required=True)
     b.add_argument("--val-clips", nargs="*", default=[])
+    b.add_argument("--prefix", default="busay_night_",
+                   help="image filename prefix (busay_day_ for daytime recordings)")
     x = sub.add_parser("assist")
     x.add_argument("--out", required=True)
     x.add_argument("--weights", required=True)

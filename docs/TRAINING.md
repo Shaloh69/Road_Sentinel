@@ -252,6 +252,51 @@ motorcycles are still missed (seen for only 1–3 frames, or never detected). Ne
 data round: label pedestrians as background, and label the missed headlights in
 a real labelling tool.
 
+### 2c. Daytime frames, labelled by a teacher model — `training/teacher_label.py`
+
+Added 2026-11-30, from that day's recordings (11:42–12:56, both cameras).
+
+**Why a teacher.** In plain daylight the deployed nano model missed vehicles
+close to the camera and fully visible — seen from the pole they are top-down
+(a delivery motorcycle in the middle of Camera A's road, a scooter and rider in
+full view). `mine_night_frames.py` labels only what that same model already
+detects, so exactly those vehicles would have stayed unlabelled. A large
+COCO-pretrained model (`yolo11x`) finds them. Its two-wheeler boxes are grown
+over the rider (our convention); COCO classes map to ours, and tricycles,
+pickups and vans are corrected in review per `acquire_datasets.py`.
+
+**The teacher misses small, far vehicles**, which the tracker catches, so the
+labels are the union: teacher boxes, plus the tracker's confirmed-moving and
+reviewed-parked boxes wherever no teacher box covers them. Review found two
+tracker errors, now rules: a tracker box mostly inside a teacher box (a bike's
+wheel boxed again) is dropped, and one the teacher sees as a person and not
+as any vehicle (even at 0.05) is dropped.
+
+Steps: `mine_night_frames.py scan` (frames with the recorder's burned-in boxes
+skipped), review the static tracks, `teacher_label.py label`, by-eye review of
+focused sheets (every frame where the teacher said bicycle or bus, every frame
+left with no box, a 36-frame sample), `teacher_label.py build`.
+
+What the review found:
+
+* **Daytime phantoms are different from night ones**: the tyres on Camera A's
+  road ("car", up to 89 s), a decorative wall grille ("motorcycle", up to
+  292 s), the camera's timestamp overlay ("truck"), the railing's shadow on
+  Camera B's road ("truck", up to 164 s), the yellow house's front ("truck").
+  All are in the data as background.
+* 26 of 123 "empty" frames still held a vehicle (mostly tricycles and far
+  motorcycles) and were dropped; the rest are true negatives.
+* The teacher calls tricycles bus/truck/car and pickups or vans bus/car; those
+  were overridden.
+
+Result (`busay_day`): 21 recordings scanned (one excluded, finished after the
+review), train 271 labelled + 117 background, valid 36 + 13 (one clip per
+camera held out: `bc66d0e6` A, `f3ec7ebb` B), 438 boxes, 45 frames dropped.
+Decisions are kept in `datasets/day_teacher/decisions.json` on irm-pc.
+
+Fine-tune: `training/finetune_day.py`, from the night model, on base + night ×4
++ day ×3, validated on all three.
+
 ### 3. Train
 
 On irm-pc (RTX 3060 Ti, 8 GB). Verified present: torch 2.5.1+cu121, CUDA
