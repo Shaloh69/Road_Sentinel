@@ -295,7 +295,34 @@ camera held out: `bc66d0e6` A, `f3ec7ebb` B), 438 boxes, 45 frames dropped.
 Decisions are kept in `datasets/day_teacher/decisions.json` on irm-pc.
 
 Fine-tune: `training/finetune_day.py`, from the night model, on base + night ×4
-+ day ×3, validated on all three.
++ day ×3, validated on all three. Early-stopped at epoch 20 (best 10), 1.0 h.
+Output: `models/runs/vehicle/vehicle_yolo26n_day_20261130/weights/best.pt`.
+
+Per set, deployed (Feb) vs night (11-29) vs day (11-30) weights:
+
+| Set | mAP50 dep / night / day | Recall dep / night / day |
+|---|---|---|
+| base valid | 0.900 / 0.908 / 0.896 | 0.916 / 0.862 / 0.825 |
+| base test | 0.823 / 0.838 / 0.837 | 0.797 / 0.786 / 0.780 |
+| night valid (14 img) | 0.225 / 0.948 / 0.948 | 0.667 / 0.944 / 0.939 |
+| day valid (49 img) | 0.212 / 0.244 / **0.383** | 0.164 / 0.257 / **0.572** |
+
+Day valid is still low in absolute terms: its labels include small far
+vehicles that all three models struggle with, and it is only 49 images.
+
+Full-tracker replay of the two held-out day recordings, checked by eye:
+
+| Recording | Deployed: counted (real) | Day: counted (real) |
+|---|---|---|
+| bc66d0e6 (A) | 19 (16) | 28 (~25) |
+| f3ec7ebb (B) | 12 (~8-10 distinct, fragments) | 9 (9, ≤1 duplicate) |
+
+Both models' false counts on A are the same kind: pedestrians under
+umbrellas (3 each). On B the deployed model also tracked the fence shadow and
+the yellow house (8 phantom tracks, never counted because static); the day
+model had none. The day model missed a white car on A and a white truck and a
+child's bicycle on B that the deployed model counted (seen 2-6 frames).
+Next data round: umbrellas and pedestrians as background, more cars.
 
 ### 3. Train
 
