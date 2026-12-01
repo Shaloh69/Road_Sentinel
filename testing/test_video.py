@@ -16,9 +16,13 @@ import time
 from pathlib import Path
 from typing import Dict, List, Any
 import argparse
+import os
 
 # AI Service URL
-AI_SERVICE_URL = "http://localhost:8000"
+# Default target. Override with --ai-url or the AI_SERVICE_URL env var: the
+# AI service normally runs on the deployment host (irm-pc over Tailscale),
+# not on the machine holding the test video.
+AI_SERVICE_URL = os.getenv("AI_SERVICE_URL", "http://localhost:8000")
 
 
 def extract_frames(video_path: str, frame_rate: int = 5):
@@ -309,8 +313,17 @@ Examples:
                        help='Save annotated frames to output folder')
     parser.add_argument('--show', action='store_true',
                        help='Display frames in real-time (press Q to quit)')
+    parser.add_argument('--ai-url', default=None,
+                       help='AI service base URL '
+                            '(default: $AI_SERVICE_URL or http://localhost:8000). '
+                            'For the deployed service use http://100.120.27.110:8000')
 
     args = parser.parse_args()
+
+    if args.ai_url:
+        global AI_SERVICE_URL
+        AI_SERVICE_URL = args.ai_url.rstrip("/")
+    print(f"AI service: {AI_SERVICE_URL}")
 
     test_video(
         args.video,

@@ -49,7 +49,7 @@ static void handle(String cmd) {
 
   if (cmd == "HELP" || cmd == "?") {
     Serial.println("STATE:clear|vehicle|speeding|crash|stopped|congestion");
-    Serial.println("      |wrongway|truck|bus|noovertake|keepright|blindcurve");
+    Serial.println("      |truck|bus|noovertake|keepright|blindcurve");
     Serial.println("      |incident|offline");
     Serial.println("TEXT:line1|line2   MODE:status|char|sand");
     Serial.println("CHAR:A   SAND:reset   SAND:rate,N");
@@ -71,7 +71,6 @@ static void handle(String cmd) {
     else if (v == "crash")      s = status_mode::ST_CRASH;
     else if (v == "stopped")    s = status_mode::ST_STOPPED;
     else if (v == "congestion") s = status_mode::ST_CONGESTION;
-    else if (v == "wrongway")   s = status_mode::ST_WRONGWAY;
     else if (v == "truck")      s = status_mode::ST_TRUCK;
     else if (v == "bus")        s = status_mode::ST_BUS;
     else if (v == "noovertake") s = status_mode::ST_NOOVERTAKE;

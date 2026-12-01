@@ -105,7 +105,6 @@ static void renderCongestion() {
 
 // Every phrase checked against the 128px width at size 2 (12px per character):
 // the widest used is "OVERTAKING" at 120px.
-static void renderWrongWay()  { renderTwoLine("WRONG", "WAY",        HC_RED,    flashOn); }
 static void renderTruck()     { renderTwoLine("TRUCK", "AHEAD",      HC_YELLOW, flashOn); }
 static void renderBus()       { renderTwoLine("BUS",   "AHEAD",      HC_YELLOW, flashOn); }
 static void renderNoOvertake(){ renderTwoLine("NO",    "OVERTAKING", HC_YELLOW, flashOn); }
@@ -160,7 +159,6 @@ void render() {
     case ST_STOPPED:    renderStopped();    break;
     case ST_CONGESTION: renderCongestion(); break;
     case ST_STOP:       renderStop();       break;
-    case ST_WRONGWAY:   renderWrongWay();   break;
     case ST_TRUCK:      renderTruck();      break;
     case ST_BUS:        renderBus();        break;
     case ST_NOOVERTAKE: renderNoOvertake(); break;
@@ -180,7 +178,7 @@ void tick(uint32_t now) {
   // alert, and must not blink.
   if ((cur == ST_VEHICLE || cur == ST_STOP || cur == ST_SPEEDING ||
        cur == ST_CRASH || cur == ST_STOPPED || cur == ST_CONGESTION ||
-       cur == ST_WRONGWAY || cur == ST_TRUCK || cur == ST_BUS ||
+       cur == ST_TRUCK || cur == ST_BUS ||
        cur == ST_NOOVERTAKE || cur == ST_KEEPRIGHT) &&
       now - lastFlash >= FLASH_INTERVAL_MS) {
     lastFlash = now;
